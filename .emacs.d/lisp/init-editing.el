@@ -4,9 +4,7 @@
 ;;
 ;;; Code:
 
-;; Indentation settings
-(setq-default indent-tabs-mode nil)  ;; Never use TAB character in code
-(auto-fill-mode -1)                  ;; Disable auto-fill mode globally
+(setq-default indent-tabs-mode nil)
 
 ;; File handling
 (setq create-lockfiles nil)
@@ -16,20 +14,13 @@
 ;; Special handling for "Edit with Emacs" browser extension
 (setq same-window-regexps '("Update\.html"))
 
-;; Consolidated hooks for removing trailing whitespace
-(dolist (hook '(c-mode-hook erlang-mode-hook yang-mode-hook 
+(dolist (hook '(c-mode-hook erlang-mode-hook yang-mode-hook
                 org-mode-hook python-mode-hook))
   (add-hook hook (lambda ()
-                   (add-to-list 'write-file-functions 
-                                'delete-trailing-whitespace))))
+                   (add-hook 'write-file-functions 'delete-trailing-whitespace nil t))))
 
-;; Python-specific settings
-(add-hook 'python-mode-hook (lambda ()
-                              (auto-fill-mode 0)))
+(use-package avy
+  :bind ("C-c j" . avy-goto-char-timer))
 
-;; Navigation
-(global-set-key (kbd "C-c j") 'avy-goto-char-timer)
-
-;; Provide this file as a feature
 (provide 'init-editing)
 ;;; init-editing.el ends here

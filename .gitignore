@@ -1,0 +1,9 @@
+# Emacs state that belongs to this machine, not to the config
+.emacs.d/elpa/
+.emacs.d/eln-cache/
+.emacs.d/auto-save-list/
+.emacs.d/transient/
+.emacs.d/tramp
+.emacs.d/projects.eld
+.emacs.d/history
+.emacs.d/custom.el
