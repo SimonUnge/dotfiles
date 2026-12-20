@@ -50,10 +50,11 @@ picks up panes that were opened or closed."
 (defvar su-agents--timer nil
   "Timer that refreshes the panes while the dashboard is visible.")
 
-(defvar su-agents-hidden-kinds '(shell device)
+(defvar su-agents-hidden-kinds '(service device shell)
   "Kinds of pane the dashboard leaves out.
-Devices are hidden by default because a loaded dataset runs dozens of
-them; `stack device list' is the better view of those.")
+Each group's heading still counts them.  Stack services and devices
+run by the dozen and rarely need attention; `stack status' and `stack
+device list' are the better views of those.")
 
 ;;; Model
 
@@ -159,10 +160,12 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
     ('service (plist-get pane :service))
     (_ (plist-get pane :title))))
 
+(defconst su-agents--kinds '(claude service device shell)
+  "Every kind of pane, in the order a group lists them.")
+
 (defun su-agents--sort-key (pane)
-  "Group PANE by worktree, then Claude before services, devices and shells."
-  (list (plist-get pane :root)
-        (seq-position '(claude service device shell) (plist-get pane :kind))
+  "Claude before services, devices and shells, then by session and window."
+  (list (seq-position su-agents--kinds (plist-get pane :kind))
         (plist-get pane :session)
         (string-to-number (plist-get pane :window))))
 
@@ -176,21 +179,64 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
                 result (if (stringp x) (string< x y) (< x y))))))
     result))
 
+(defun su-agents--hidden-p (pane)
+  "Non-nil if PANE's kind is one the dashboard leaves out."
+  (memq (plist-get pane :kind) su-agents-hidden-kinds))
+
+(defun su-agents--has-kind-p (kinds panes)
+  "Non-nil if any of PANES is of one of KINDS."
+  (seq-some (lambda (pane) (memq (plist-get pane :kind) kinds)) panes))
+
+(defun su-agents--heading (root panes)
+  "The heading of ROOT's group, counting the hidden services and devices of PANES."
+  (let ((counts (seq-keep (lambda (kind)
+                            (let ((n (seq-count (lambda (pane)
+                                                  (and (eq (plist-get pane :kind) kind)
+                                                       (su-agents--hidden-p pane)))
+                                                panes)))
+                              (and (> n 0) (format "%d %s%s" n kind (if (= n 1) "" "s")))))
+                          ;; Nearly every worktree has a spare shell or two
+                          '(service device))))
+    (concat (propertize (file-name-nondirectory root) 'face 'bold)
+            (when counts
+              (propertize (format "  (%s hidden)" (string-join counts ", ")) 'face 'shadow)))))
+
+(defun su-agents--entry (pane)
+  "PANE as a `tabulated-list' entry."
+  (list (plist-get pane :id)
+        (vector (format "%s:%s" (plist-get pane :session) (plist-get pane :window))
+                (symbol-name (plist-get pane :kind))
+                (su-agents--status-cell pane)
+                (su-agents--what pane))))
+
+(defun su-agents--groups ()
+  "The panes as one group per worktree, worktrees with a Claude first.
+A worktree is left out when nothing in it would show and it runs no
+stack, so stray shells do not add empty groups."
+  (let ((groups (seq-filter
+                 (pcase-lambda (`(,_root . ,panes))
+                   (or (seq-remove #'su-agents--hidden-p panes)
+                       (su-agents--has-kind-p '(service device) panes)))
+                 (seq-group-by (lambda (pane) (plist-get pane :root)) su-agents--panes))))
+    (mapcar (pcase-lambda (`(,root . ,panes))
+              (cons (su-agents--heading root panes)
+                    (mapcar #'su-agents--entry
+                            (sort (seq-remove #'su-agents--hidden-p panes)
+                                  (lambda (a b)
+                                    (su-agents--key< (su-agents--sort-key a)
+                                                     (su-agents--sort-key b)))))))
+            (sort groups
+                  (pcase-lambda (`(,root-a . ,panes-a) `(,root-b . ,panes-b))
+                    (let ((claude-a (su-agents--has-kind-p '(claude) panes-a))
+                          (claude-b (su-agents--has-kind-p '(claude) panes-b)))
+                      (if (eq (not claude-a) (not claude-b))
+                          (string< (file-name-nondirectory root-a)
+                                   (file-name-nondirectory root-b))
+                        claude-a)))))))
+
 (defun su-agents--render ()
   "Redraw the dashboard from `su-agents--panes', keeping point on its row."
-  (setq tabulated-list-entries
-        (mapcar (lambda (pane)
-                  (list (plist-get pane :id)
-                        (vector (file-name-nondirectory (plist-get pane :root))
-                                (format "%s:%s" (plist-get pane :session) (plist-get pane :window))
-                                (symbol-name (plist-get pane :kind))
-                                (su-agents--status-cell pane)
-                                (su-agents--what pane))))
-                (sort (seq-remove (lambda (pane)
-                                    (memq (plist-get pane :kind) su-agents-hidden-kinds))
-                                  su-agents--panes)
-                      (lambda (a b)
-                        (su-agents--key< (su-agents--sort-key a) (su-agents--sort-key b))))))
+  (setq tabulated-list-groups (su-agents--groups))
   (tabulated-list-print t))
 
 (defun su-agents--pane-at-point ()
@@ -251,6 +297,11 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
   (interactive)
   (su-agents--toggle-kind 'device))
 
+(defun su-agents-toggle-services ()
+  "Show or hide cloud-scaffold service panes."
+  (interactive)
+  (su-agents--toggle-kind 'service))
+
 (defvar-keymap su-agents-mode-map
   :parent tabulated-list-mode-map
   "RET" #'su-agents-jump
@@ -258,15 +309,17 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
   "s"   #'su-agents-send
   "k"   #'su-agents-kill
   "r"   #'su-agents-review
-  "t"   #'su-agents-toggle-shells
+  "S"   #'su-agents-toggle-services
   "d"   #'su-agents-toggle-devices
+  "t"   #'su-agents-toggle-shells
   "g"   #'su-agents-refresh)
 
 (define-derived-mode su-agents-mode tabulated-list-mode "Agents"
   "Dashboard over the Claude sessions, services and devices in tmux.
+One group per worktree; services, devices and shells are hidden until
+toggled, and each group's heading counts what it hides.
 \\{su-agents-mode-map}"
-  (setq tabulated-list-format [("Worktree" 32 nil)
-                               ("Pane" 14 nil)
+  (setq tabulated-list-format [("Pane" 14 nil)
                                ("Kind" 8 nil)
                                ("Status" 12 nil)
                                ("What" 0 nil)])
