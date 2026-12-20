@@ -7,3 +7,4 @@
 .emacs.d/projects.eld
 .emacs.d/history
 .emacs.d/custom.el
+*.elc

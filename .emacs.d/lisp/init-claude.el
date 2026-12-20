@@ -1,18 +1,30 @@
 ;;; init-claude.el --- Claude Code integration -*- lexical-binding: t -*-
 ;;; Commentary:
-;; Claude Code CLI inside Emacs via claude-code-ide.el, rendered with ghostel.
-;; On first use ghostel offers to download its prebuilt native module.
+;; Claude sessions live in tmux; Emacs is the control panel over them.
+;; su-agents is the dashboard and mode-line counter, su-review the local
+;; review comments on a worktree's diff.  claude-code-ide stays available
+;; for running a Claude inside Emacs.
 ;;
 ;;; Code:
 
+(use-package su-agents
+  :ensure nil
+  :bind ("C-c a" . su-agents)
+  ;; The mode-line counter works before the dashboard is first opened
+  :hook (after-init . su-agents-watch-mode))
+
+(use-package su-review
+  :ensure nil
+  :commands su-review
+  :bind ("C-c r" . su-review))
+
 (use-package ghostel
-  :ensure t
   :commands (ghostel ghostel-project))
 
 (use-package claude-code-ide
   :vc (:url "https://github.com/manzaltu/claude-code-ide.el" :rev :newest)
   ;; C-c C-' from the README can't be typed in a TTY frame
-  :bind ("C-c a" . claude-code-ide-menu)
+  :bind ("C-c A" . claude-code-ide-menu)
   :custom
   (claude-code-ide-terminal-backend 'ghostel)
   (claude-code-ide-window-side 'right)

@@ -85,9 +85,10 @@ A pane killed with its Claude in it never runs the SessionEnd hook."
         (t 'shell)))
 
 (defun su-agents--root (path)
-  "The worktree containing PATH, or PATH when it is in none."
+  "The worktree containing PATH, or PATH when it is in none.
+Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
   (let ((root (locate-dominating-file path ".git")))
-    (directory-file-name (expand-file-name (or root path)))))
+    (directory-file-name (file-truename (or root path)))))
 
 (defun su-agents--update (panes)
   "Store PANES from tmux with their state, then redraw what shows them."
@@ -120,7 +121,7 @@ A pane killed with its Claude in it never runs the SessionEnd hook."
   "The Claude panes whose worktree is ROOT."
   (seq-filter (lambda (pane)
                 (and (eq (plist-get pane :kind) 'claude)
-                     (equal (plist-get pane :root) (directory-file-name root))))
+                     (equal (plist-get pane :root) (su-agents--root root))))
               su-agents--panes))
 
 ;;; Dashboard
