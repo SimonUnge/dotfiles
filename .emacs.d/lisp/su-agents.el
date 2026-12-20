@@ -268,7 +268,7 @@ a prompt, has its own point, which the redraw would reset to the top."
         (user-error "Pane %s is gone; g to refresh" id))))
 
 (defun su-agents-jump ()
-  "Switch tmux to the pane at point.  `prefix L' in tmux comes back."
+  "Switch tmux to the pane at point.  `prefix e' in tmux comes back."
   (interactive)
   (su-tmux-jump (plist-get (su-agents--pane-at-point) :id)))
 

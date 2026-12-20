@@ -96,19 +96,27 @@ single fork whatever the number of panes."
            (kill-buffer buffer)))))))
 
 (defun su-tmux--run (&rest args)
-  "Run tmux with ARGS synchronously, signalling an error if it fails."
+  "Run tmux with ARGS synchronously and return its trimmed output.
+Signals an error if tmux fails."
   (with-temp-buffer
     (unless (zerop (apply #'call-process "tmux" nil t nil args))
-      (error "tmux %s: %s" (car args) (string-trim (buffer-string))))))
+      (error "tmux %s: %s" (car args) (string-trim (buffer-string))))
+    (string-trim (buffer-string))))
 
 (defun su-tmux-jump (pane-id)
   "Switch the tmux client showing this frame to PANE-ID.
 The frame's terminal device is the tmux client to move, so the jump
-happens in tmux itself and nothing is nested inside Emacs.  `prefix L'
-\(tmux's `switch-client -l') comes back."
+happens in tmux itself and nothing is nested inside Emacs.
+
+The pane the client showed, this Emacs, is saved in the global tmux
+option @su-return, for the `prefix e' binding in .tmux.conf to come
+back to.  tmux's own `prefix L' only returns to another session, and
+Emacs and the agents usually share one."
   (let ((tty (terminal-name (frame-terminal))))
     (unless (and tty (string-prefix-p "/dev/" tty) (getenv "TMUX"))
       (user-error "This frame is not a terminal inside tmux"))
+    (su-tmux--run "set-option" "-g" "@su-return"
+                  (su-tmux--run "display-message" "-p" "-c" tty "#{pane_id}"))
     (su-tmux--run "select-window" "-t" pane-id)
     (su-tmux--run "select-pane" "-t" pane-id)
     (su-tmux--run "switch-client" "-c" tty "-t" pane-id)))
