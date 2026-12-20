@@ -24,6 +24,10 @@
 (require 'init-scala)
 (require 'init-org)
 (require 'init-search)
+(require 'init-claude)
+
+;; Old Amazon Q / Kiro integration, disabled in favour of init-claude
+;;(require 'init-amazon-q)
 ;;(require 'init-amazon-q-lsp)
 
 ;; Custom variables - kept in init.el
@@ -35,9 +39,9 @@
  '(Man-notify-method 'pushy)
  '(org-agenda-files '("~/org/"))
  '(package-selected-packages
-   '(avy company compat erlang exec-path-from-shell git-link magit
-         marginalia markdown-mode orderless org-tree-slide rg sbt-mode
-         scala-mode vertico)))
+   '(ag avy clipetty company compat erlang exec-path-from-shell git-link
+        magit marginalia markdown-mode orderless org-tree-slide rg
+        sbt-mode scala-mode vertico vterm vterm-toggle)))
 
 (custom-set-faces
  ;; custom-set-faces was added by Custom.
