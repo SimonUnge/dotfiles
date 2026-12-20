@@ -6,7 +6,7 @@
 # when it is free, so a busy or hung Emacs can never block the agent.
 #
 # Registered in ~/.claude/settings.json for SessionStart, UserPromptSubmit,
-# PreToolUse (AskUserQuestion only), PermissionRequest, PostToolUse, Stop,
+# PermissionRequest (which AskUserQuestion also raises), PostToolUse, Stop,
 # StopFailure and SessionEnd.
 
 [ -n "$TMUX_PANE" ] || exit 0
@@ -19,7 +19,7 @@ event=$(printf '%s' "$input" | jq -r '.hook_event_name')
 case "$event" in
   SessionEnd)                     rm -f "$file"; exit 0 ;;
   UserPromptSubmit|PostToolUse)   state=working ;;
-  PreToolUse|PermissionRequest)   state=waiting ;;
+  PermissionRequest)              state=waiting ;;
   Stop|SessionStart)              state=done ;;
   StopFailure)                    state=error ;;
   *)                              exit 0 ;;

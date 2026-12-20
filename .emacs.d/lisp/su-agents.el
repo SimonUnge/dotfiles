@@ -1,0 +1,339 @@
+;;; su-agents.el --- Dashboard over the agents and services in tmux -*- lexical-binding: t -*-
+;;; Commentary:
+;; One buffer listing every tmux pane worth knowing about: Claude
+;; sessions with their state, cloud-scaffold services, simulated
+;; devices.  Rows are grouped by worktree.  From a row you can jump to
+;; the pane in tmux, view its output, send it a prompt, kill it, or open
+;; the review of its worktree.
+;;
+;; Agent state comes from the Claude hook claude/su-agent-status.sh,
+;; which writes one JSON file per pane.  Emacs watches that directory,
+;; so the hook never waits for Emacs.  `su-agents-watch-mode' keeps the
+;; watch and puts a count of agents waiting for you in the mode line.
+;;
+;;; Code:
+
+(require 'filenotify)
+(require 'seq)
+(require 'subr-x)
+(require 'tabulated-list)
+(require 'su-tmux)
+
+(declare-function su-review "su-review" (directory))
+
+(defgroup su-agents nil
+  "Dashboard over the agents and services running in tmux."
+  :group 'tools)
+
+(defcustom su-agents-status-dir
+  (expand-file-name "su-agents" (or (getenv "XDG_CACHE_HOME") "~/.cache"))
+  "Directory the Claude hook writes one status file per tmux pane into."
+  :type 'directory)
+
+(defcustom su-agents-refresh-interval 5
+  "Seconds between pane refreshes while the dashboard is visible.
+Agent state arrives through the status files as it changes; this only
+picks up panes that were opened or closed."
+  :type 'number)
+
+(defconst su-agents-buffer-name "*agents*")
+
+(defvar su-agents--panes nil
+  "Pane plists from the last refresh, with :kind, :root and :status added.")
+
+(defvar su-agents--watch nil
+  "The `file-notify' descriptor on `su-agents-status-dir'.")
+
+(defvar su-agents--debounce nil
+  "Timer that coalesces a burst of status file events into one refresh.")
+
+(defvar su-agents--timer nil
+  "Timer that refreshes the panes while the dashboard is visible.")
+
+(defvar su-agents-hidden-kinds '(shell device)
+  "Kinds of pane the dashboard leaves out.
+Devices are hidden by default because a loaded dataset runs dozens of
+them; `stack device list' is the better view of those.")
+
+;;; Model
+
+(defun su-agents--status-file (pane-id)
+  "The status file the hook writes for PANE-ID, e.g. %12 -> 12.json."
+  (expand-file-name (concat (string-remove-prefix "%" pane-id) ".json")
+                    su-agents-status-dir))
+
+(defun su-agents--read-status (pane-id)
+  "The status plist the hook last wrote for PANE-ID, or nil."
+  (let ((file (su-agents--status-file pane-id)))
+    (when (file-exists-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (json-parse-buffer :object-type 'plist :null-object nil)))))
+
+(defun su-agents--prune (pane-ids)
+  "Delete status files of panes that are not in PANE-IDS any more.
+A pane killed with its Claude in it never runs the SessionEnd hook."
+  (dolist (file (directory-files su-agents-status-dir t "\\`[0-9]+\\.json\\'"))
+    (unless (member (concat "%" (file-name-base file)) pane-ids)
+      (delete-file file))))
+
+(defun su-agents--kind (pane)
+  "What PANE runs: claude, device, service or shell."
+  (cond ((equal (plist-get pane :command) "claude") 'claude)
+        ((not (string-empty-p (plist-get pane :device))) 'device)
+        ((plist-get pane :service) 'service)
+        (t 'shell)))
+
+(defun su-agents--root (path)
+  "The worktree containing PATH, or PATH when it is in none."
+  (let ((root (locate-dominating-file path ".git")))
+    (directory-file-name (expand-file-name (or root path)))))
+
+(defun su-agents--update (panes)
+  "Store PANES from tmux with their state, then redraw what shows them."
+  (make-directory su-agents-status-dir t)
+  (su-agents--prune (mapcar (lambda (pane) (plist-get pane :id)) panes))
+  (setq su-agents--panes
+        (mapcar (lambda (pane)
+                  (let ((kind (su-agents--kind pane)))
+                    (append (list :kind kind
+                                  :root (su-agents--root (plist-get pane :path))
+                                  :status (and (eq kind 'claude)
+                                               (su-agents--read-status (plist-get pane :id))))
+                            pane)))
+                panes))
+  (force-mode-line-update t)
+  (when-let* ((buffer (get-buffer su-agents-buffer-name)))
+    (with-current-buffer buffer
+      (su-agents--render))))
+
+(defun su-agents-refresh ()
+  "Read the panes from tmux again, asynchronously."
+  (interactive)
+  (su-tmux-list-panes #'su-agents--update))
+
+(defun su-agents--state (pane)
+  "PANE's agent state from its status file: working, waiting, done, error."
+  (plist-get (plist-get pane :status) :state))
+
+(defun su-agents-claude-panes (root)
+  "The Claude panes whose worktree is ROOT."
+  (seq-filter (lambda (pane)
+                (and (eq (plist-get pane :kind) 'claude)
+                     (equal (plist-get pane :root) (directory-file-name root))))
+              su-agents--panes))
+
+;;; Dashboard
+
+(defun su-agents--age (time)
+  "How long ago TIME (epoch seconds) was, as 12s, 3m, 2h or 4d."
+  (let ((seconds (- (float-time) time)))
+    (cond ((< seconds 60) (format "%ds" seconds))
+          ((< seconds 3600) (format "%dm" (/ seconds 60)))
+          ((< seconds 86400) (format "%dh" (/ seconds 3600)))
+          (t (format "%dd" (/ seconds 86400))))))
+
+(defun su-agents--status-cell (pane)
+  "The Status column for PANE."
+  (pcase (plist-get pane :kind)
+    ('claude
+     (if-let* ((status (plist-get pane :status)))
+         (let ((state (plist-get status :state)))
+           (propertize (format "%s %s" state (su-agents--age (plist-get status :time)))
+                       'face (pcase state
+                               ("waiting" 'error)
+                               ("working" 'warning)
+                               ("error" 'error)
+                               (_ 'success))))
+       "-"))
+    ((or 'service 'device) "running")
+    (_ "")))
+
+(defun su-agents--what (pane)
+  "The What column for PANE: the task, service or device it runs."
+  (pcase (plist-get pane :kind)
+    ;; Claude prefixes its title with a spinner or a ✳
+    ('claude (replace-regexp-in-string "\\`[^[:alnum:]]+ " "" (plist-get pane :title)))
+    ('device (plist-get pane :device))
+    ('service (plist-get pane :service))
+    (_ (plist-get pane :title))))
+
+(defun su-agents--sort-key (pane)
+  "Group PANE by worktree, then Claude before services, devices and shells."
+  (list (plist-get pane :root)
+        (seq-position '(claude service device shell) (plist-get pane :kind))
+        (plist-get pane :session)
+        (string-to-number (plist-get pane :window))))
+
+(defun su-agents--key< (a b)
+  "Compare sort keys A and B element by element."
+  (let (result decided)
+    (while (and a (not decided))
+      (let ((x (pop a)) (y (pop b)))
+        (unless (equal x y)
+          (setq decided t
+                result (if (stringp x) (string< x y) (< x y))))))
+    result))
+
+(defun su-agents--render ()
+  "Redraw the dashboard from `su-agents--panes', keeping point on its row."
+  (setq tabulated-list-entries
+        (mapcar (lambda (pane)
+                  (list (plist-get pane :id)
+                        (vector (file-name-nondirectory (plist-get pane :root))
+                                (format "%s:%s" (plist-get pane :session) (plist-get pane :window))
+                                (symbol-name (plist-get pane :kind))
+                                (su-agents--status-cell pane)
+                                (su-agents--what pane))))
+                (sort (seq-remove (lambda (pane)
+                                    (memq (plist-get pane :kind) su-agents-hidden-kinds))
+                                  su-agents--panes)
+                      (lambda (a b)
+                        (su-agents--key< (su-agents--sort-key a) (su-agents--sort-key b))))))
+  (tabulated-list-print t))
+
+(defun su-agents--pane-at-point ()
+  "The pane plist of the dashboard row at point."
+  (let ((id (or (tabulated-list-get-id) (user-error "No pane on this line"))))
+    (or (seq-find (lambda (pane) (equal (plist-get pane :id) id)) su-agents--panes)
+        (user-error "Pane %s is gone; g to refresh" id))))
+
+(defun su-agents-jump ()
+  "Switch tmux to the pane at point.  `prefix L' in tmux comes back."
+  (interactive)
+  (su-tmux-jump (plist-get (su-agents--pane-at-point) :id)))
+
+(defun su-agents-view ()
+  "Show the output of the pane at point in an Emacs buffer."
+  (interactive)
+  (let ((pane (su-agents--pane-at-point)))
+    (su-tmux-view (plist-get pane :id)
+                  (format "%s:%s %s" (plist-get pane :session) (plist-get pane :window)
+                          (su-agents--what pane)))))
+
+(defun su-agents-send (text)
+  "Type TEXT into the pane at point and press Enter."
+  (interactive
+   (list (read-string (format "Send to %s: " (su-agents--what (su-agents--pane-at-point))))))
+  (su-tmux-send (plist-get (su-agents--pane-at-point) :id) text))
+
+(defun su-agents-kill ()
+  "Kill the pane at point, after asking."
+  (interactive)
+  (let ((pane (su-agents--pane-at-point)))
+    (when (yes-or-no-p (format "Kill pane %s:%s (%s)? "
+                               (plist-get pane :session) (plist-get pane :window)
+                               (su-agents--what pane)))
+      (su-tmux-kill-pane (plist-get pane :id))
+      (su-agents-refresh))))
+
+(defun su-agents-review ()
+  "Open the review of the worktree of the pane at point."
+  (interactive)
+  (su-review (plist-get (su-agents--pane-at-point) :root)))
+
+(defun su-agents--toggle-kind (kind)
+  "Show KIND of pane if it is hidden, hide it if it is shown."
+  (setq su-agents-hidden-kinds
+        (if (memq kind su-agents-hidden-kinds)
+            (remq kind su-agents-hidden-kinds)
+          (cons kind su-agents-hidden-kinds)))
+  (su-agents--render))
+
+(defun su-agents-toggle-shells ()
+  "Show or hide plain shell panes."
+  (interactive)
+  (su-agents--toggle-kind 'shell))
+
+(defun su-agents-toggle-devices ()
+  "Show or hide simulated device panes."
+  (interactive)
+  (su-agents--toggle-kind 'device))
+
+(defvar-keymap su-agents-mode-map
+  :parent tabulated-list-mode-map
+  "RET" #'su-agents-jump
+  "v"   #'su-agents-view
+  "s"   #'su-agents-send
+  "k"   #'su-agents-kill
+  "r"   #'su-agents-review
+  "t"   #'su-agents-toggle-shells
+  "d"   #'su-agents-toggle-devices
+  "g"   #'su-agents-refresh)
+
+(define-derived-mode su-agents-mode tabulated-list-mode "Agents"
+  "Dashboard over the Claude sessions, services and devices in tmux.
+\\{su-agents-mode-map}"
+  (setq tabulated-list-format [("Worktree" 32 nil)
+                               ("Pane" 14 nil)
+                               ("Kind" 8 nil)
+                               ("Status" 12 nil)
+                               ("What" 0 nil)])
+  (setq tabulated-list-padding 1)
+  (tabulated-list-init-header))
+
+;;;###autoload
+(defun su-agents ()
+  "Show the agent dashboard."
+  (interactive)
+  (let ((buffer (get-buffer-create su-agents-buffer-name)))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'su-agents-mode)
+        (su-agents-mode))
+      (su-agents--render))
+    (pop-to-buffer-same-window buffer)
+    (su-agents-refresh)))
+
+;;; Watching for state changes
+
+(defun su-agents--schedule-refresh (&rest _)
+  "Refresh shortly, folding a burst of status file events into one refresh."
+  (unless (timerp su-agents--debounce)
+    (setq su-agents--debounce
+          (run-with-timer 0.3 nil (lambda ()
+                                    (setq su-agents--debounce nil)
+                                    (su-agents-refresh))))))
+
+(defun su-agents--tick ()
+  "Refresh the panes if the dashboard is on screen."
+  (when-let* ((buffer (get-buffer su-agents-buffer-name)))
+    (when (get-buffer-window buffer t)
+      (su-agents-refresh))))
+
+(defun su-agents--mode-line ()
+  "Mode line text counting the agents waiting for you, or nil for none."
+  (let ((waiting (seq-count (lambda (pane) (equal (su-agents--state pane) "waiting"))
+                            su-agents--panes)))
+    (when (> waiting 0)
+      (propertize (format " ⚑%d " waiting)
+                  'face 'error
+                  'help-echo "Agents waiting for you; mouse-1 opens the dashboard"
+                  'mouse-face 'mode-line-highlight
+                  'local-map (make-mode-line-mouse-map 'mouse-1 #'su-agents)))))
+
+(defconst su-agents--mode-line-entry '(:eval (su-agents--mode-line)))
+
+;;;###autoload
+(define-minor-mode su-agents-watch-mode
+  "Track agent state from the Claude hook.
+Also counts the agents waiting for you in the mode line."
+  :global t
+  (when su-agents--watch
+    (file-notify-rm-watch su-agents--watch)
+    (setq su-agents--watch nil))
+  (when (timerp su-agents--timer)
+    (cancel-timer su-agents--timer))
+  (setq global-mode-string (delete su-agents--mode-line-entry global-mode-string))
+  (when su-agents-watch-mode
+    (make-directory su-agents-status-dir t)
+    (setq su-agents--watch
+          (file-notify-add-watch su-agents-status-dir '(change)
+                                 #'su-agents--schedule-refresh))
+    (setq su-agents--timer
+          (run-with-timer su-agents-refresh-interval su-agents-refresh-interval
+                          #'su-agents--tick))
+    (push su-agents--mode-line-entry global-mode-string)
+    (su-agents-refresh)))
+
+(provide 'su-agents)
+;;; su-agents.el ends here
