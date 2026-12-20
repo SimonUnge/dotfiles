@@ -234,10 +234,32 @@ stack, so stray shells do not add empty groups."
                                    (file-name-nondirectory root-b))
                         claude-a)))))))
 
+(defun su-agents--line-of (id)
+  "Position of the dashboard row for pane ID, or nil."
+  (save-excursion
+    (goto-char (point-min))
+    (let (found)
+      (while (and (not found) (not (eobp)))
+        (if (equal (tabulated-list-get-id) id)
+            (setq found (point))
+          (forward-line 1)))
+      found)))
+
 (defun su-agents--render ()
-  "Redraw the dashboard from `su-agents--panes', keeping point on its row."
-  (setq tabulated-list-groups (su-agents--groups))
-  (tabulated-list-print t))
+  "Redraw the dashboard from `su-agents--panes', keeping each window on its row.
+`tabulated-list-print' only restores the buffer's point.  A window
+that is not selected, such as the dashboard while the minibuffer reads
+a prompt, has its own point, which the redraw would reset to the top."
+  (let ((rows (mapcar (lambda (window)
+                        (cons window (save-excursion
+                                       (goto-char (window-point window))
+                                       (tabulated-list-get-id))))
+                      (get-buffer-window-list nil nil t))))
+    (setq tabulated-list-groups (su-agents--groups))
+    (tabulated-list-print t)
+    (pcase-dolist (`(,window . ,id) rows)
+      (when-let* ((pos (and id (su-agents--line-of id))))
+        (set-window-point window pos)))))
 
 (defun su-agents--pane-at-point ()
   "The pane plist of the dashboard row at point."
@@ -258,11 +280,15 @@ stack, so stray shells do not add empty groups."
                   (format "%s:%s %s" (plist-get pane :session) (plist-get pane :window)
                           (su-agents--what pane)))))
 
-(defun su-agents-send (text)
-  "Type TEXT into the pane at point and press Enter."
+(defun su-agents-send (pane-id text)
+  "Type TEXT into PANE-ID, the pane at point, and press Enter.
+The pane is read before the prompt: the dashboard can redraw while
+you type, and the row at point afterwards may be another one."
   (interactive
-   (list (read-string (format "Send to %s: " (su-agents--what (su-agents--pane-at-point))))))
-  (su-tmux-send (plist-get (su-agents--pane-at-point) :id) text))
+   (let ((pane (su-agents--pane-at-point)))
+     (list (plist-get pane :id)
+           (read-string (format "Send to %s: " (su-agents--what pane))))))
+  (su-tmux-send pane-id text))
 
 (defun su-agents-kill ()
   "Kill the pane at point, after asking."
