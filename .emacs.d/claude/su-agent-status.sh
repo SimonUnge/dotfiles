@@ -9,8 +9,10 @@
 # process, so their hooks see the same $TMUX_PANE; each one gets
 # <pane>-<agent_id>.json instead, recording which worktree it works in:
 # the cwd it started in (an isolation worktree), and the worktree of
-# every file it edits or directory it cd's into (one it made itself
-# with git worktree add).
+# every file it edits (one it made itself with git worktree add).
+# Directories it only cd's into do not count: reviewers and Explore
+# agents visit worktrees they do not work in.  lisp/su-agents.el reads
+# the same edits from the transcripts for work done before this hook.
 #
 # Registered in ~/.claude/settings.json for SessionStart, UserPromptSubmit,
 # PermissionRequest (which AskUserQuestion also raises), PostToolUse, Stop,
@@ -54,14 +56,10 @@ if [ -n "$agent" ]; then
         '$old + {state: "done", time: $time,
                  summary: (.last_assistant_message // "" | split("\n")[0] | .[0:200])}' ;;
     PostToolUse)
-      target=$(field 'if (.tool_name | test("^(Edit|Write|NotebookEdit)$"))
-                      then (.tool_input.file_path // .tool_input.notebook_path)
-                      else (.tool_input.command // ""
-                            | capture("^\\s*(?:cd|git -C)\\s+[\"'\'']?(?<d>[^ \"'\'';&|]+)").d // empty)
-                      end')
+      target=$(field 'select(.tool_name | test("^(Edit|Write|NotebookEdit)$"))
+                      | .tool_input.file_path // .tool_input.notebook_path')
       [ -n "$target" ] || exit 0
-      [ -d "$target" ] || target=$(dirname "$target")
-      root=$(root_of "$target")
+      root=$(root_of "$(dirname "$target")")
       [ -n "$root" ] || exit 0
       printf '%s' "$old" | jq -e --arg root "$root" '.roots // [] | index($root)' >/dev/null && exit 0
       write "$file" --argjson old "$old" --arg root "$root" \

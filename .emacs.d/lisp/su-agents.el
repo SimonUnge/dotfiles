@@ -379,30 +379,85 @@ you type, and the row at point afterwards may be another one."
                                       (shell-quote-argument root))))))
     (unless (string-empty-p branch) branch)))
 
+(defun su-agents--session-id (pane-id)
+  "The id of the Claude session in PANE-ID, from Claude's own registry.
+Claude keeps ~/.claude/sessions/<pid>.json for each session, with the
+tmux pane it runs in as session:@window.%pane.  A pane can have files
+from earlier sessions too; the most recently updated one is current."
+  (plist-get
+   (seq-reduce (lambda (best file)
+                 (let ((session (su-agents--read-json file)))
+                   (if (and (string-suffix-p (concat "." pane-id) (or (plist-get session :tmux) ""))
+                            (or (null best)
+                                (> (plist-get session :updatedAt) (plist-get best :updatedAt))))
+                       session
+                     best)))
+               (directory-files (expand-file-name "~/.claude/sessions") t "\\`[0-9]+\\.json\\'")
+               nil)
+   :sessionId))
+
+(defconst su-agents--edits-filter
+  "fromjson? | select(.type == \"assistant\") | .message.content[]?
+   | select(.type == \"tool_use\" and (.name | test(\"^(Edit|Write|NotebookEdit)$\")))
+   | [(input_filename | ltrimstr(\"agent-\") | rtrimstr(\".jsonl\")),
+      (.input.file_path // .input.notebook_path)]
+   | @tsv"
+  "jq filter over raw transcript lines: each file edit as agent<TAB>path.
+Lines are read raw and parsed with fromjson?, so the half-written last
+line of a running subagent's transcript is skipped instead of failing.")
+
+(defun su-agents--session-prs (session-id)
+  "The worktrees the subagents of SESSION-ID edited files in, newest first.
+Each is (ROOT . META), META being the .meta.json plist of the latest
+subagent that edited there.  Read from the transcripts, so it covers
+subagents that ran before the status hook was installed."
+  (when-let* ((dir (car (file-expand-wildcards
+                         (expand-file-name (format "~/.claude/projects/*/%s/subagents"
+                                                   session-id))))))
+    (let* ((default-directory (file-name-as-directory dir))
+           ;; Newest transcript first, so the first agent seen in a worktree is its latest
+           (transcripts (sort (directory-files dir nil "\\`agent-.*\\.jsonl\\'")
+                              (lambda (a b) (file-newer-than-file-p a b))))
+           (latest (make-hash-table :test 'equal))
+           roots)
+      (dolist (line (and transcripts
+                         (apply #'process-lines "jq" "-R" "-r" su-agents--edits-filter transcripts)))
+        (pcase-let* ((`(,agent ,path) (split-string line "\t"))
+                     (directory (file-name-directory path)))
+          ;; Worktrees removed since, and edits outside any repository, are not PRs
+          (when (and (file-directory-p directory) (locate-dominating-file directory ".git"))
+            (let ((root (su-agents--root directory)))
+              (unless (gethash root latest)
+                (puthash root agent latest)
+                (push root roots))))))
+      (mapcar (lambda (root)
+                (cons root (su-agents--read-json
+                            (format "agent-%s.meta.json" (gethash root latest)))))
+              (nreverse roots)))))
+
+(defun su-agents--pr (root what)
+  "A `su-agents--prs' choice for worktree ROOT, described by WHAT."
+  (cons (format "%-40s %-30s %s"
+                (or (su-agents--branch root) "(detached)")
+                (su-agents--worktree-name root)
+                (truncate-string-to-width what 60 nil nil "…"))
+        root))
+
 (defun su-agents--prs (row)
   "The worktrees ROW's work is in, as (LABEL . ROOT), one per would-be PR.
-For a Claude session: its own worktree and those of the subagents it
-launched.  For a subagent: its worktree."
-  (let ((rows (if (eq (plist-get row :kind) 'subagent)
-                  (list row)
-                (cons row (seq-filter (lambda (other)
-                                        (and (eq (plist-get other :kind) 'subagent)
-                                             (equal (plist-get other :target) (plist-get row :id))))
-                                      su-agents--panes)))))
-    (seq-uniq
-     (mapcar (lambda (r)
-               (let ((root (plist-get r :root)))
-                 (cons (format "%-40s %-30s %s"
-                               (or (su-agents--branch root) "(detached)")
-                               (su-agents--worktree-name root)
-                               (if (eq r row)
-                                   (if (eq (plist-get r :kind) 'subagent)
-                                       (su-agents--what r)
-                                     "the session's own worktree")
-                                 (truncate-string-to-width (su-agents--what r) 60 nil nil "…")))
-                       root)))
-             rows)
-     (lambda (a b) (equal (cdr a) (cdr b))))))
+For a Claude session: those its subagents edited files in, newest
+first, then its own.  For a subagent: its worktree."
+  (if (eq (plist-get row :kind) 'subagent)
+      (list (su-agents--pr (plist-get row :root) (su-agents--what row)))
+    (let ((own (plist-get row :root))
+          (session (su-agents--session-id (plist-get row :id))))
+      (append
+       (seq-keep (pcase-lambda (`(,root . ,meta))
+                   (unless (equal root own)
+                     (su-agents--pr root (format "%s: %s" (plist-get meta :agentType)
+                                                 (plist-get meta :description)))))
+                 (and session (su-agents--session-prs session)))
+       (list (su-agents--pr own "the session's own worktree"))))))
 
 (defun su-agents-review ()
   "Review a PR of the row at point: a worktree its work is in.
