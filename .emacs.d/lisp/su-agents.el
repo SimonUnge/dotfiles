@@ -19,7 +19,7 @@
 (require 'tabulated-list)
 (require 'su-tmux)
 
-(declare-function su-review "su-review" (directory))
+(declare-function su-review "su-review" (&optional directory recipient))
 
 (defgroup su-agents nil
   "Dashboard over the agents and services running in tmux."
