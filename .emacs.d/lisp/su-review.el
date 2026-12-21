@@ -353,23 +353,24 @@ On the outdated block, asks which outdated comment."
   (find-file-other-window su-review--file))
 
 (defun su-review-submit ()
-  "Ask the Claude working in this worktree to address the open comments."
+  "Ask the Claude working in this worktree to address the open comments.
+When the work was done by a subagent, the review goes to the
+orchestrator that launched it, which has the pane."
   (interactive)
   (unless (seq-some (lambda (c) (equal (plist-get c :state) "OPEN"))
                     (su-review--read su-review--file))
     (user-error "No open comments"))
-  (let* ((panes (or (su-agents-claude-panes su-review--root)
-                    (user-error "No Claude in tmux is working in %s" su-review--root)))
-         (names (mapcar (lambda (pane)
-                          (cons (format "%s:%s %s" (plist-get pane :session)
-                                        (plist-get pane :window) (plist-get pane :title))
-                                pane))
-                        panes))
-         (pane (if (cdr names)
-                   (cdr (assoc (completing-read "Send review to: " names nil t) names))
-                 (car panes))))
-    (su-tmux-send (plist-get pane :id) (concat "/address-review " su-review--file))
-    (message "Review sent to %s:%s" (plist-get pane :session) (plist-get pane :window))))
+  (let* ((choices (seq-uniq
+                   (mapcar (lambda (row) (cons (su-agents-describe row) (plist-get row :target)))
+                           (or (su-agents-agents-in su-review--root)
+                               (user-error "No Claude or subagent is working in %s"
+                                           su-review--root)))
+                   (lambda (a b) (equal (cdr a) (cdr b)))))
+         (choice (if (cdr choices)
+                     (assoc (completing-read "Send review to: " choices nil t) choices)
+                   (car choices))))
+    (su-tmux-send (cdr choice) (format "/address-review %s %s" su-review--file su-review--root))
+    (message "Review sent to %s" (car choice))))
 
 (defvar-keymap su-review-mode-map
   "C" #'su-review-comment

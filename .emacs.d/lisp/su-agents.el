@@ -58,25 +58,63 @@ device list' are the better views of those.")
 
 ;;; Model
 
-(defun su-agents--status-file (pane-id)
-  "The status file the hook writes for PANE-ID, e.g. %12 -> 12.json."
-  (expand-file-name (concat (string-remove-prefix "%" pane-id) ".json")
-                    su-agents-status-dir))
+(defconst su-agents--file-regexp "\\`\\([0-9]+\\)\\(?:-\\([[:alnum:]]+\\)\\)?\\.json\\'"
+  "Status file names.
+<pane>.json for a session, <pane>-<agent>.json for a subagent.")
+
+(defun su-agents--read-json (file)
+  "The plist in JSON FILE, or nil if FILE does not exist."
+  (when (file-exists-p file)
+    (with-temp-buffer
+      (insert-file-contents file)
+      (json-parse-buffer :object-type 'plist :null-object nil :array-type 'list))))
 
 (defun su-agents--read-status (pane-id)
   "The status plist the hook last wrote for PANE-ID, or nil."
-  (let ((file (su-agents--status-file pane-id)))
-    (when (file-exists-p file)
-      (with-temp-buffer
-        (insert-file-contents file)
-        (json-parse-buffer :object-type 'plist :null-object nil)))))
+  (su-agents--read-json
+   (expand-file-name (concat (string-remove-prefix "%" pane-id) ".json")
+                     su-agents-status-dir)))
 
 (defun su-agents--prune (pane-ids)
   "Delete status files of panes that are not in PANE-IDS any more.
 A pane killed with its Claude in it never runs the SessionEnd hook."
-  (dolist (file (directory-files su-agents-status-dir t "\\`[0-9]+\\.json\\'"))
-    (unless (member (concat "%" (file-name-base file)) pane-ids)
+  (dolist (file (directory-files su-agents-status-dir t su-agents--file-regexp))
+    (string-match su-agents--file-regexp (file-name-nondirectory file))
+    (unless (member (concat "%" (match-string 1 (file-name-nondirectory file))) pane-ids)
       (delete-file file))))
+
+(defun su-agents--subagent-root (status orchestrator)
+  "The worktree of the subagent in STATUS, if it is not ORCHESTRATOR's.
+The worktree it started in comes first, which is set for an isolation
+worktree; then those of the files it edited and directories it cd'd
+into, in order, which find one it made itself."
+  (seq-find (lambda (root) (not (equal root (plist-get orchestrator :root))))
+            (mapcar #'su-agents--root
+                    (seq-remove #'string-empty-p
+                                (cons (plist-get status :start_root)
+                                      (plist-get status :roots))))))
+
+(defun su-agents--subagents (panes)
+  "Rows for the subagents of the Claude PANES that have a worktree of their own.
+A subagent has no pane; its row points at its orchestrator's, the
+:target that jumping and sending use.  Subagents working in their
+orchestrator's worktree, like reviewers and verifiers, are left out."
+  (seq-keep
+   (lambda (file)
+     (string-match su-agents--file-regexp (file-name-nondirectory file))
+     (let* ((pane-id (concat "%" (match-string 1 (file-name-nondirectory file))))
+            (orchestrator (seq-find (lambda (pane) (equal (plist-get pane :id) pane-id)) panes))
+            (status (su-agents--read-json file))
+            (root (and orchestrator (su-agents--subagent-root status orchestrator))))
+       (when root
+         (list :kind 'subagent
+               :id (concat pane-id "/" (plist-get status :agent))
+               :target pane-id
+               :root root
+               :status status
+               :session (plist-get orchestrator :session)
+               :window (plist-get orchestrator :window)))))
+   (directory-files su-agents-status-dir t "\\`[0-9]+-[[:alnum:]]+\\.json\\'")))
 
 (defun su-agents--kind (pane)
   "What PANE runs: claude, device, service or shell."
@@ -95,15 +133,18 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
   "Store PANES from tmux with their state, then redraw what shows them."
   (make-directory su-agents-status-dir t)
   (su-agents--prune (mapcar (lambda (pane) (plist-get pane :id)) panes))
-  (setq su-agents--panes
-        (mapcar (lambda (pane)
-                  (let ((kind (su-agents--kind pane)))
-                    (append (list :kind kind
-                                  :root (su-agents--root (plist-get pane :path))
-                                  :status (and (eq kind 'claude)
-                                               (su-agents--read-status (plist-get pane :id))))
-                            pane)))
-                panes))
+  (let ((rows (mapcar (lambda (pane)
+                        (let ((kind (su-agents--kind pane)))
+                          (append (list :kind kind
+                                        :target (plist-get pane :id)
+                                        :root (su-agents--root (plist-get pane :path))
+                                        :status (and (eq kind 'claude)
+                                                     (su-agents--read-status (plist-get pane :id))))
+                                  pane)))
+                      panes)))
+    (setq su-agents--panes
+          (append rows (su-agents--subagents
+                        (seq-filter (lambda (row) (eq (plist-get row :kind) 'claude)) rows)))))
   (force-mode-line-update t)
   (when-let* ((buffer (get-buffer su-agents-buffer-name)))
     (with-current-buffer buffer
@@ -118,12 +159,18 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
   "PANE's agent state from its status file: working, waiting, done, error."
   (plist-get (plist-get pane :status) :state))
 
-(defun su-agents-claude-panes (root)
-  "The Claude panes whose worktree is ROOT."
-  (seq-filter (lambda (pane)
-                (and (eq (plist-get pane :kind) 'claude)
-                     (equal (plist-get pane :root) (su-agents--root root))))
+(defun su-agents-agents-in (root)
+  "The Claude sessions and subagents whose worktree is ROOT.
+Send to a row's :target: for a subagent that is its orchestrator."
+  (seq-filter (lambda (row)
+                (and (memq (plist-get row :kind) '(claude subagent))
+                     (equal (plist-get row :root) (su-agents--root root))))
               su-agents--panes))
+
+(defun su-agents-describe (row)
+  "ROW as one short line: where it runs and what it does."
+  (format "%s:%s %s" (plist-get row :session) (plist-get row :window)
+          (truncate-string-to-width (su-agents--what row) 60 nil nil "…")))
 
 ;;; Dashboard
 
@@ -148,6 +195,11 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
                                ("error" 'error)
                                (_ 'success))))
        "-"))
+    ('subagent
+     (let ((status (plist-get pane :status)))
+       (propertize (format "%s %s" (plist-get status :state)
+                           (su-agents--age (plist-get status :time)))
+                   'face (if (equal (plist-get status :state) "done") 'success 'warning))))
     ((or 'service 'device) "running")
     (_ "")))
 
@@ -156,15 +208,20 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
   (pcase (plist-get pane :kind)
     ;; Claude prefixes its title with a spinner or a ✳
     ('claude (replace-regexp-in-string "\\`[^[:alnum:]]+ " "" (plist-get pane :title)))
+    ('subagent (let ((status (plist-get pane :status)))
+                 (string-join (delq nil (list (plist-get status :type)
+                                              (plist-get status :summary)))
+                              ": ")))
     ('device (plist-get pane :device))
     ('service (plist-get pane :service))
     (_ (plist-get pane :title))))
 
-(defconst su-agents--kinds '(claude service device shell)
+(defconst su-agents--kinds '(claude subagent service device shell)
   "Every kind of pane, in the order a group lists them.")
 
 (defun su-agents--sort-key (pane)
-  "Claude before services, devices and shells, then by session and window."
+  "Claude sessions and subagents first, then services, devices and shells.
+Within a kind, by session and window."
   (list (seq-position su-agents--kinds (plist-get pane :kind))
         (plist-get pane :session)
         (string-to-number (plist-get pane :window))))
@@ -187,8 +244,16 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
   "Non-nil if any of PANES is of one of KINDS."
   (seq-some (lambda (pane) (memq (plist-get pane :kind) kinds)) panes))
 
+(defun su-agents--worktree-name (root)
+  "Short name of worktree ROOT for a group heading.
+Claude's isolation worktrees are <repo>/.claude/worktrees/agent-<id>;
+those are named after their repo and a short id."
+  (if (string-match "/\\([^/]+\\)/\\.claude/worktrees/agent-\\([[:alnum:]]\\{8\\}\\)" root)
+      (format "%s ▸ agent-%s" (match-string 1 root) (match-string 2 root))
+    (file-name-nondirectory root)))
+
 (defun su-agents--heading (root panes)
-  "The heading of ROOT's group, counting the hidden services and devices of PANES."
+  "The heading of ROOT's group, counting the hidden services and devices in PANES."
   (let ((counts (seq-keep (lambda (kind)
                             (let ((n (seq-count (lambda (pane)
                                                   (and (eq (plist-get pane :kind) kind)
@@ -197,7 +262,7 @@ Symlinks are resolved, so ~/git/x and /local/home/.../git/x match."
                               (and (> n 0) (format "%d %s%s" n kind (if (= n 1) "" "s")))))
                           ;; Nearly every worktree has a spare shell or two
                           '(service device))))
-    (concat (propertize (file-name-nondirectory root) 'face 'bold)
+    (concat (propertize (su-agents--worktree-name root) 'face 'bold)
             (when counts
               (propertize (format "  (%s hidden)" (string-join counts ", ")) 'face 'shadow)))))
 
@@ -227,8 +292,8 @@ stack, so stray shells do not add empty groups."
                                                      (su-agents--sort-key b)))))))
             (sort groups
                   (pcase-lambda (`(,root-a . ,panes-a) `(,root-b . ,panes-b))
-                    (let ((claude-a (su-agents--has-kind-p '(claude) panes-a))
-                          (claude-b (su-agents--has-kind-p '(claude) panes-b)))
+                    (let ((claude-a (su-agents--has-kind-p '(claude subagent) panes-a))
+                          (claude-b (su-agents--has-kind-p '(claude subagent) panes-b)))
                       (if (eq (not claude-a) (not claude-b))
                           (string< (file-name-nondirectory root-a)
                                    (file-name-nondirectory root-b))
@@ -270,13 +335,13 @@ a prompt, has its own point, which the redraw would reset to the top."
 (defun su-agents-jump ()
   "Switch tmux to the pane at point.  `prefix e' in tmux comes back."
   (interactive)
-  (su-tmux-jump (plist-get (su-agents--pane-at-point) :id)))
+  (su-tmux-jump (plist-get (su-agents--pane-at-point) :target)))
 
 (defun su-agents-view ()
   "Show the output of the pane at point in an Emacs buffer."
   (interactive)
   (let ((pane (su-agents--pane-at-point)))
-    (su-tmux-view (plist-get pane :id)
+    (su-tmux-view (plist-get pane :target)
                   (format "%s:%s %s" (plist-get pane :session) (plist-get pane :window)
                           (su-agents--what pane)))))
 
@@ -286,14 +351,21 @@ The pane is read before the prompt: the dashboard can redraw while
 you type, and the row at point afterwards may be another one."
   (interactive
    (let ((pane (su-agents--pane-at-point)))
-     (list (plist-get pane :id)
-           (read-string (format "Send to %s: " (su-agents--what pane))))))
+     (list (plist-get pane :target)
+           (read-string
+            (if (eq (plist-get pane :kind) 'subagent)
+                (format "Send to its orchestrator %s:%s: "
+                        (plist-get pane :session) (plist-get pane :window))
+              (format "Send to %s: " (su-agents--what pane)))))))
   (su-tmux-send pane-id text))
 
 (defun su-agents-kill ()
   "Kill the pane at point, after asking."
   (interactive)
   (let ((pane (su-agents--pane-at-point)))
+    (when (eq (plist-get pane :kind) 'subagent)
+      (user-error "A subagent has no pane of its own; its orchestrator is %s:%s"
+                  (plist-get pane :session) (plist-get pane :window)))
     (when (yes-or-no-p (format "Kill pane %s:%s (%s)? "
                                (plist-get pane :session) (plist-get pane :window)
                                (su-agents--what pane)))

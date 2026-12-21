@@ -1,12 +1,13 @@
 ---
 name: address-review
-description: Address Simon's local review comments on this worktree's diff, written in Emacs with su-review. Use when invoked as /address-review <comments file>, or when asked to address, answer or work through review comments in an agent-review org file.
+description: Address Simon's local review comments on this worktree's diff, written in Emacs with su-review. Use when invoked as /address-review <comments file> <worktree>, or when asked to address, answer or work through review comments in an agent-review org file.
 ---
 
 # Address review comments
 
-Simon reviewed the diff of this worktree in Emacs and left comments, the way
-he would on a GitHub PR. The argument is the comments file: $ARGUMENTS
+Simon reviewed the diff of a worktree in Emacs and left comments, the way
+he would on a GitHub PR. The arguments are the comments file, then the
+worktree: $ARGUMENTS
 
 ## The file
 
@@ -34,6 +35,18 @@ An Org file with one top-level heading per comment:
   Earlier fixes may have moved the line, so find it by `LINE_TEXT` near `LINE`,
   not by the number alone.
 - The thread under the drawer is the conversation so far, oldest first.
+
+## Which worktree
+
+The second argument is the worktree the comments are about. Every `PATH` is
+relative to it.
+
+- If it is your own working directory, do the work yourself.
+- If it is another worktree, the work was probably done by a subagent you
+  launched. Then hand the review to that subagent if you can still reach it,
+  or launch a new agent in that worktree with this skill and both arguments.
+  Do it yourself only when your own instructions say you edit code. An
+  orchestrator that only dispatches should keep doing that.
 
 ## What to do
 
