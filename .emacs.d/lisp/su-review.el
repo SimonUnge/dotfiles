@@ -3,10 +3,10 @@
 ;; GitHub-style review of an agent's work without leaving Emacs.
 ;; `su-review' opens a Magit diff of the working tree against the
 ;; merge-base with origin's default branch, so it shows committed and
-;; uncommitted changes together.  On a diff line, C writes a comment,
+;; uncommitted changes together.  On a diff line, c writes a comment,
 ;; which is shown under that line.  S submits the review: it sends
-;; `/address-review <comments file>' to the Claude working in that
-;; worktree, which answers each comment in the same file.  Its replies
+;; `/address-review <comments file> <worktree>' to the Claude that owns
+;; the work, which answers each comment in the same file.  Its replies
 ;; show up as they are written.
 ;;
 ;; Comments live in <git dir>/agent-review/<branch>.org.  The git dir is
@@ -59,6 +59,9 @@
 (defvar-local su-review--file nil "Org file with this review's comments.")
 (defvar-local su-review--watch nil "`file-notify' descriptor on the comments.")
 (defvar-local su-review--overlays nil "Overlays showing the comments.")
+(defvar-local su-review--pending nil
+  "Timer of a redraw due to a comments file change, or t if the redraw
+waits until the buffer is on screen again.")
 
 ;;; The comments file
 
@@ -218,12 +221,12 @@ line number it was written on."
                 (split-string (plist-get comment :thread) "\n")
                 ""))))
 
-(defun su-review--show-at (pos string &optional id)
-  "Show STRING before the line after the one at POS, tagged with comment ID."
+(defun su-review--show-at (pos string ids)
+  "Show STRING before the line after the one at POS, tagged with comment IDS."
   (let* ((at (save-excursion (goto-char pos) (min (point-max) (1+ (line-end-position)))))
          (overlay (make-overlay at at)))
     (overlay-put overlay 'before-string string)
-    (overlay-put overlay 'su-review-id id)
+    (overlay-put overlay 'su-review-ids ids)
     (push overlay su-review--overlays)))
 
 (defun su-review--render ()
@@ -236,9 +239,10 @@ line number it was written on."
       (unless (equal (plist-get comment :state) "RESOLVED")
         (if-let* ((pos (su-review--locate comment lines)))
             (su-review--show-at pos (su-review--thread-string comment)
-                                (plist-get comment :id))
+                                (list (plist-get comment :id)))
           (push comment outdated))))
     (when outdated
+      (setq outdated (nreverse outdated))
       (su-review--show-at
        (point-min)
        (concat (propertize "  Outdated: the line these are on changed, or is not in this diff\n"
@@ -247,35 +251,55 @@ line number it was written on."
                             (su-review--thread-string
                              comment (format "%s:%d" (plist-get comment :file)
                                              (plist-get comment :line))))
-                          (nreverse outdated) ""))))))
+                          outdated ""))
+       (mapcar (lambda (comment) (plist-get comment :id)) outdated)))))
 
 (defun su-review--on-file-event (buffer event)
-  "Redraw BUFFER's comments when EVENT touches its comments file.
+  "Redraw BUFFER's comments soon when EVENT touches its comments file.
 Editors and `sed -i' write a temporary file and rename it over the
 original, so the comments file can be the rename's target, the fourth
-element of EVENT, as well as the file the event is about."
+element of EVENT, as well as the file the event is about.
+
+One write is several events, so the redraw waits for a burst to end.
+A buffer that is not on screen redraws when it is shown again."
   (when (and (buffer-live-p buffer)
              (member (file-name-nondirectory (buffer-local-value 'su-review--file buffer))
                      (mapcar #'file-name-nondirectory
                              (seq-filter #'stringp (list (nth 2 event) (nth 3 event))))))
     (with-current-buffer buffer
+      (cond ((timerp su-review--pending))
+            ((get-buffer-window buffer t)
+             (setq su-review--pending
+                   (run-with-timer 0.2 nil #'su-review--render-pending buffer)))
+            (t (setq su-review--pending t))))))
+
+(defun su-review--render-pending (buffer)
+  "Redraw BUFFER's comments for the change that is pending, if it is live."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq su-review--pending nil)
       (su-review--render))))
+
+(defun su-review--on-shown (window)
+  "Redraw the comments of WINDOW's buffer if a change came while it was hidden."
+  (let ((buffer (window-buffer window)))
+    (when (eq (buffer-local-value 'su-review--pending buffer) t)
+      (su-review--render-pending buffer))))
 
 ;;; Commands
 
 (defun su-review--comment-id-at-point ()
   "The ID of the comment shown under the line at point.
-On the outdated block, asks which outdated comment."
-  (let* ((at (min (point-max) (1+ (line-end-position))))
-         (overlay (seq-find (lambda (o) (overlay-get o 'before-string))
-                            (seq-filter (lambda (o) (memq o su-review--overlays))
-                                        (overlays-in at at)))))
-    (cond ((null overlay) (user-error "No comment under this line"))
-          ((overlay-get overlay 'su-review-id))
-          (t (completing-read "Comment #: "
-                              (mapcar (lambda (c) (plist-get c :id))
-                                      (seq-remove (lambda (c) (equal (plist-get c :state) "RESOLVED"))
-                                                  (su-review--read su-review--file))))))))
+Asks which when there are several: comments on the same line, or the
+outdated block, which is shown under the first line."
+  (let ((ids (seq-mapcat (lambda (o) (overlay-get o 'su-review-ids))
+                         (seq-filter (lambda (o) (memq o su-review--overlays))
+                                     (let ((at (min (point-max) (1+ (line-end-position)))))
+                                       (overlays-in at at))))))
+    (pcase ids
+      ('nil (user-error "No comment under this line"))
+      (`(,id) id)
+      (_ (completing-read "Comment #: " ids nil t)))))
 
 (defvar-local su-review--compose-done nil
   "Function the compose buffer calls with its text on C-c C-c.")
@@ -322,8 +346,7 @@ On the outdated block, asks which outdated comment."
      (format "Comment on %s:%d" (nth 0 line) (nth 2 line))
      (lambda (text)
        (with-current-buffer buffer
-         (su-review--add su-review--file line text)
-         (su-review--render))))))
+         (su-review--add su-review--file line text))))))
 
 (defun su-review-reply ()
   "Reply to the comment under the line at point, which opens it again."
@@ -340,15 +363,13 @@ On the outdated block, asks which outdated comment."
                             (org-end-of-subtree t t)
                             (unless (bolp) (insert "\n"))
                             (insert (format "** %s\n%s\n" (user-login-name)
-                                            (su-review--indent text)))))
-         (su-review--render))))))
+                                            (su-review--indent text))))))))))
 
 (defun su-review-resolve ()
   "Resolve the comment under the line at point, which hides it."
   (interactive)
   (su-review--edit su-review--file (su-review--comment-id-at-point)
-                   (lambda () (org-todo "RESOLVED")))
-  (su-review--render))
+                   (lambda () (org-todo "RESOLVED"))))
 
 (defun su-review-open-file ()
   "Visit this review's comments file."
@@ -378,11 +399,23 @@ subagents the status hook never saw."
          (choice (if (cdr choices)
                      (assoc (completing-read "Send review to: " choices nil t) choices)
                    (car choices))))
-    (su-tmux-send (cdr choice) (format "/address-review %s %s" su-review--file su-review--root))
+    (su-agents-send-to (cdr choice) (format "/address-review %s %s" su-review--file su-review--root))
     (message "Review sent to %s" (car choice))))
 
+(defconst su-review--hooks
+  '((magit-refresh-buffer-hook . su-review--render)
+    (window-buffer-change-functions . su-review--on-shown)
+    ;; Reopening a review makes Magit run the major mode again, which
+    ;; drops this mode's buffer-local state but not its overlays and
+    ;; file watch; turning the mode off first removes those
+    (change-major-mode-hook . su-review--stop)
+    (kill-buffer-hook . su-review--stop))
+  "Buffer-local hooks `su-review-mode' adds, and the functions it adds.")
+
+;; Magit's hunk and file keymaps are text properties on the diff, which
+;; beat a minor mode's keys; of these they only bind C, so comment is c
 (defvar-keymap su-review-mode-map
-  "C" #'su-review-comment
+  "c" #'su-review-comment
   "A" #'su-review-reply
   "R" #'su-review-resolve
   "S" #'su-review-submit
@@ -395,29 +428,27 @@ subagents the status hook never saw."
   (when su-review--watch
     (file-notify-rm-watch su-review--watch)
     (setq su-review--watch nil))
-  (remove-hook 'magit-refresh-buffer-hook #'su-review--refresh t)
-  (if (not su-review-mode)
-      (progn (mapc #'delete-overlay su-review--overlays)
-             (setq su-review--overlays nil))
+  (when (timerp su-review--pending)
+    (cancel-timer su-review--pending))
+  (setq su-review--pending nil)
+  (mapc #'delete-overlay su-review--overlays)
+  (setq su-review--overlays nil)
+  (dolist (hook '(magit-refresh-buffer-hook window-buffer-change-functions
+                  change-major-mode-hook kill-buffer-hook))
+    (remove-hook hook (alist-get hook su-review--hooks) t))
+  (when su-review-mode
     (make-directory (file-name-directory su-review--file) t)
     (setq su-review--watch
           (file-notify-add-watch (file-name-directory su-review--file) '(change)
                                  (apply-partially #'su-review--on-file-event
                                                   (current-buffer))))
-    (add-hook 'magit-refresh-buffer-hook #'su-review--refresh nil t)
-    (add-hook 'kill-buffer-hook #'su-review--stop nil t)
+    (dolist (hook su-review--hooks)
+      (add-hook (car hook) (cdr hook) nil t))
     (su-review--render)))
 
-(defun su-review--stop ()
-  "Turn the review mode off, which removes its file watch."
-  (su-review-mode -1))
-
-(defun su-review--refresh ()
-  "Redraw the comments after Magit redraws the diff.
-Magit reuses one diff buffer per repository, so when it now shows some
-other diff the review mode turns itself off."
-  (if (equal magit-buffer-diff-range su-review--base)
-      (su-review--render)
+(defun su-review--stop (&rest _)
+  "Turn the review mode off, which removes its overlays and file watch."
+  (when su-review-mode
     (su-review-mode -1)))
 
 ;;;###autoload
@@ -436,7 +467,16 @@ RECIPIENT is the dashboard row the review was opened from, which
                    (user-error "HEAD has no merge-base with %s" upstream)))
          (root default-directory)
          (file (su-review--comment-file))
-         (buffer (magit-diff-working-tree base)))
+         ;; A buffer locked to this diff, which Magit's other diffs of the
+         ;; repository do not reuse; the arguments are those of
+         ;; `magit-diff-working-tree'
+         (buffer (magit-setup-buffer #'magit-diff-mode t
+                   (magit-buffer-diff-range base)
+                   (magit-buffer-diff-typearg nil)
+                   (magit-buffer-diff-type 'committed)
+                   (magit-buffer-diff-args nil)
+                   (magit-buffer-diff-files nil)
+                   (magit-buffer-diff-files-suspended nil))))
     (with-current-buffer buffer
       (setq su-review--root (su-agents--root root)
             su-review--base base
