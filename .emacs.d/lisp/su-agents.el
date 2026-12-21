@@ -464,10 +464,17 @@ first, then its own.  For a subagent: its worktree."
 An orchestrator's subagents work in worktrees of their own, so for a
 Claude session with any, this asks which one."
   (interactive)
-  (let ((prs (su-agents--prs (su-agents--pane-at-point))))
+  (let* ((row (su-agents--pane-at-point))
+         (prs (su-agents--prs row)))
     (su-review (if (cdr prs)
                    (cdr (assoc (completing-read "Review which PR: " prs nil t) prs))
-                 (cdar prs)))))
+                 (cdar prs))
+               row)))
+
+(defun su-agents-live-p (row)
+  "Non-nil if the pane ROW sends to is still in tmux."
+  (seq-some (lambda (pane) (equal (plist-get pane :id) (plist-get row :target)))
+            su-agents--panes))
 
 (defun su-agents--toggle-kind (kind)
   "Show KIND of pane if it is hidden, hide it if it is shown."

@@ -54,6 +54,7 @@
   "Text of a comment thread.")
 
 (defvar-local su-review--root nil "Worktree this review buffer shows.")
+(defvar-local su-review--recipient nil "Dashboard row the review was opened from.")
 (defvar-local su-review--base nil "Commit the review diffs against.")
 (defvar-local su-review--file nil "Org file with this review's comments.")
 (defvar-local su-review--watch nil "`file-notify' descriptor on the comments.")
@@ -357,14 +358,20 @@ On the outdated block, asks which outdated comment."
 (defun su-review-submit ()
   "Ask the Claude working in this worktree to address the open comments.
 When the work was done by a subagent, the review goes to the
-orchestrator that launched it, which has the pane."
+orchestrator that launched it, which has the pane.  A review opened
+from a dashboard row offers that row's agent first, which covers
+subagents the status hook never saw."
   (interactive)
   (unless (seq-some (lambda (c) (equal (plist-get c :state) "OPEN"))
                     (su-review--read su-review--file))
     (user-error "No open comments"))
-  (let* ((choices (seq-uniq
+  (let* ((rows (append (and su-review--recipient
+                            (su-agents-live-p su-review--recipient)
+                            (list su-review--recipient))
+                       (su-agents-agents-in su-review--root)))
+         (choices (seq-uniq
                    (mapcar (lambda (row) (cons (su-agents-describe row) (plist-get row :target)))
-                           (or (su-agents-agents-in su-review--root)
+                           (or rows
                                (user-error "No Claude or subagent is working in %s"
                                            su-review--root)))
                    (lambda (a b) (equal (cdr a) (cdr b)))))
@@ -414,10 +421,12 @@ other diff the review mode turns itself off."
     (su-review-mode -1)))
 
 ;;;###autoload
-(defun su-review (&optional directory)
+(defun su-review (&optional directory recipient)
   "Review the worktree containing DIRECTORY, or `default-directory'.
 Diffs the working tree against its merge-base with origin's default
-branch.  Untracked files are not in the diff until they are added."
+branch.  Untracked files are not in the diff until they are added.
+RECIPIENT is the dashboard row the review was opened from, which
+`su-review-submit' offers first."
   (interactive)
   (let* ((default-directory (or (magit-toplevel directory)
                                 (user-error "Not in a git repository")))
@@ -431,7 +440,8 @@ branch.  Untracked files are not in the diff until they are added."
     (with-current-buffer buffer
       (setq su-review--root (su-agents--root root)
             su-review--base base
-            su-review--file file)
+            su-review--file file
+            su-review--recipient recipient)
       (su-review-mode 1))
     buffer))
 
