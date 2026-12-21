@@ -36,41 +36,58 @@ An Org file with one top-level heading per comment:
   not by the number alone.
 - The thread under the drawer is the conversation so far, oldest first.
 
-## Which worktree
+## You own this review
 
 The second argument is the worktree the comments are about. Every `PATH` is
-relative to it.
+relative to it. Often it is not your own: Simon sends the review of a
+subagent's worktree to you, the orchestrator that launched it.
 
-- If it is your own working directory, do the work yourself.
-- If it is another worktree, the work was probably done by a subagent you
-  launched. Then hand the review to that subagent if you can still reach it,
-  or launch a new agent in that worktree with this skill and both arguments.
-  Do it yourself only when your own instructions say you edit code. An
-  orchestrator that only dispatches should keep doing that.
+You own the conversation, whoever changes the code. You triage every comment,
+you write every reply and you set every state. Subagents you dispatch change
+code and report back to you. They never read or write the comments file. That
+keeps one writer on the file, and keeps you aware of where every comment
+stands.
 
-## What to do
+## Triage
 
-Work through every heading whose state is `OPEN`, in order. Leave `ADDRESSED`
-and `RESOLVED` headings alone.
+Read every heading whose state is `OPEN`, the whole thread under each, and
+the code each points at. Leave `ADDRESSED` and `RESOLVED` headings alone.
+Then sort each open comment into one of three kinds:
 
-1. Read the comment and the whole thread, then the code it points at.
-2. Decide which kind it is:
-   - **A change request.** Make the change. Follow the repository's own
-     instructions (AGENTS.md, CLAUDE.md) as for any other change, including
-     tests and build checks.
-   - **A question.** Answer it. Change code only if the answer shows it is
-     wrong.
-   - **A request you think is wrong.** Do not make it. Say why, with the
-     concrete reason, so Simon can decide.
-3. Append your reply as the last child heading of that comment: a line
+- **A question.** Answer it yourself. If the answer shows the code is wrong,
+  it is also a change request.
+- **A change request.** It goes into the fix round below.
+- **A request you think is wrong.** Do not make it. Reply with the concrete
+  reason, so Simon can decide.
+
+## The fix round
+
+Make all the change requests for one worktree as one round, not one per
+comment.
+
+- **If your own instructions say you never edit code**, as an orchestrator's
+  do, the round goes through your usual agents. For a ship-ticket PR that is a
+  fix brief, brief-check, the implementer, then the verifier, like any other
+  finding. Give the implementer each comment's ID, `PATH`, line and text, and
+  the worktree. Tell it not to touch the comments file.
+- **Otherwise make the changes yourself**, following the repository's own
+  instructions (AGENTS.md, CLAUDE.md), including tests and build checks.
+
+## Replies
+
+Once a comment is answered, or its change is in and verified:
+
+1. Append your reply as the last child heading of that comment: a line
    `** claude`, then the reply with every line indented by two spaces. Indent
-   so no reply line can start with `*` and become a heading. Say what you
-   changed and where (file and line), or answer the question. Keep it short.
-4. Change that comment's state from `OPEN` to `ADDRESSED`.
+   so no reply line can start with `*` and become a heading. Say what changed,
+   where (file and line) and in which commit, or answer the question. Keep it
+   short.
+2. Change that comment's state from `OPEN` to `ADDRESSED`.
 
 Edit the file with the Edit tool, one comment at a time, so Simon sees replies
-appear as you go. Never edit Simon's text, never delete a comment, and never
+appear as you go. Answer the questions and pushbacks right away, before the
+fix round finishes. Never edit Simon's text, never delete a comment, and never
 set `RESOLVED`. Only Simon resolves comments.
 
 When every `OPEN` comment is `ADDRESSED`, give a short summary in the chat: one
-line per comment, with its ID.
+line per comment, with its ID, and whether its change is verified.
