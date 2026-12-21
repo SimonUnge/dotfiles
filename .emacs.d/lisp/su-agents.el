@@ -372,10 +372,47 @@ you type, and the row at point afterwards may be another one."
       (su-tmux-kill-pane (plist-get pane :id))
       (su-agents-refresh))))
 
+(defun su-agents--branch (root)
+  "The branch checked out in worktree ROOT, or nil on a detached HEAD."
+  (let ((branch (string-trim (shell-command-to-string
+                              (format "git -C %s branch --show-current 2>/dev/null"
+                                      (shell-quote-argument root))))))
+    (unless (string-empty-p branch) branch)))
+
+(defun su-agents--prs (row)
+  "The worktrees ROW's work is in, as (LABEL . ROOT), one per would-be PR.
+For a Claude session: its own worktree and those of the subagents it
+launched.  For a subagent: its worktree."
+  (let ((rows (if (eq (plist-get row :kind) 'subagent)
+                  (list row)
+                (cons row (seq-filter (lambda (other)
+                                        (and (eq (plist-get other :kind) 'subagent)
+                                             (equal (plist-get other :target) (plist-get row :id))))
+                                      su-agents--panes)))))
+    (seq-uniq
+     (mapcar (lambda (r)
+               (let ((root (plist-get r :root)))
+                 (cons (format "%-40s %-30s %s"
+                               (or (su-agents--branch root) "(detached)")
+                               (su-agents--worktree-name root)
+                               (if (eq r row)
+                                   (if (eq (plist-get r :kind) 'subagent)
+                                       (su-agents--what r)
+                                     "the session's own worktree")
+                                 (truncate-string-to-width (su-agents--what r) 60 nil nil "…")))
+                       root)))
+             rows)
+     (lambda (a b) (equal (cdr a) (cdr b))))))
+
 (defun su-agents-review ()
-  "Open the review of the worktree of the pane at point."
+  "Review a PR of the row at point: a worktree its work is in.
+An orchestrator's subagents work in worktrees of their own, so for a
+Claude session with any, this asks which one."
   (interactive)
-  (su-review (plist-get (su-agents--pane-at-point) :root)))
+  (let ((prs (su-agents--prs (su-agents--pane-at-point))))
+    (su-review (if (cdr prs)
+                   (cdr (assoc (completing-read "Review which PR: " prs nil t) prs))
+                 (cdar prs)))))
 
 (defun su-agents--toggle-kind (kind)
   "Show KIND of pane if it is hidden, hide it if it is shown."

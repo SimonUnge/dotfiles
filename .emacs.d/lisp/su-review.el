@@ -62,10 +62,12 @@
 ;;; The comments file
 
 (defun su-review--comment-file ()
-  "The comments file for the branch checked out in `default-directory'."
-  (let ((branch (or (magit-get-current-branch)
-                    (user-error "Detached HEAD: check out the branch to review"))))
-    (expand-file-name (concat "agent-review/" branch ".org") (magit-gitdir))))
+  "The comments file for the branch checked out in `default-directory'.
+On a detached HEAD, as agents often leave their worktrees, it is
+detached.org.  The git dir is per worktree, so that is still one
+file per worktree."
+  (expand-file-name (concat "agent-review/" (or (magit-get-current-branch) "detached") ".org")
+                    (magit-gitdir)))
 
 (defun su-review--thread-text ()
   "The comment and its replies under the heading at point."
