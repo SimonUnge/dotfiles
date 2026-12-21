@@ -388,10 +388,7 @@ ask first."
   "The Name column for ROW: the task, service or device it runs."
   (pcase (plist-get row :kind)
     ;; Claude prefixes its title with a spinner or a ✳
-    ('claude (let ((title (replace-regexp-in-string "\\`[^[:alnum:]]+ " "" (plist-get row :title))))
-               (if (member (su-agents--state row) '("asks" "asked"))
-                   (format "%s ▸ %s" title (su-agents--session-request (plist-get row :status)))
-                 title)))
+    ('claude (replace-regexp-in-string "\\`[^[:alnum:]]+ " "" (plist-get row :title)))
     ('subagent (let ((meta (plist-get row :meta)))
                  (string-join (delq nil (list (plist-get (plist-get row :status) :type)
                                               (plist-get meta :description)))
@@ -399,6 +396,15 @@ ask first."
     ('device (plist-get row :device))
     ('service (plist-get row :service))
     (_ (plist-get row :title))))
+
+(defun su-agents--ask (row)
+  "The Ask column for ROW: what a session in asks or asked asks you."
+  (if (member (su-agents--state row) '("asks" "asked"))
+      (su-agents--session-request (plist-get row :status))
+    ""))
+
+(defconst su-agents--name-max-width 40
+  "The Name column fits its longest name up to this many columns.")
 
 (defconst su-agents--kinds '(claude subagent service device shell)
   "Every kind of row, in the order a group lists them.")
@@ -456,7 +462,8 @@ those are named after their repo and a short id."
         (vector (format "%s:%s" (plist-get pane :session) (plist-get pane :window))
                 (symbol-name (plist-get pane :kind))
                 (su-agents--status-cell pane)
-                (su-agents--what pane))))
+                (su-agents--what pane)
+                (su-agents--ask pane))))
 
 (defun su-agents--groups ()
   "The panes as one group per worktree, worktrees with a Claude first.
@@ -509,6 +516,7 @@ window on a group heading, which is no row, stays on its line."
                                 (list window (tabulated-list-get-id) (line-number-at-pos))))
                             (get-buffer-window-list nil nil t))))
         (setq tabulated-list-groups groups)
+        (su-agents--fit-name-column groups)
         (tabulated-list-print t)
         (pcase-dolist (`(,window ,id ,line) places)
           (set-window-point window (or (and id (su-agents--line-of id))
@@ -516,6 +524,19 @@ window on a group heading, which is no row, stays on its line."
                                          (goto-char (point-min))
                                          (forward-line (1- line))
                                          (point)))))))))
+
+(defun su-agents--fit-name-column (groups)
+  "Make the Name column as wide as the longest name in GROUPS, up to a cap."
+  (let ((width (min su-agents--name-max-width
+                    (apply #'max 4 (mapcan (pcase-lambda (`(,_ . ,entries))
+                                             (mapcar (lambda (entry) (string-width (aref (cadr entry) 3)))
+                                                     entries))
+                                           groups)))))
+    (unless (= width (cadr (aref tabulated-list-format 3)))
+      ;; A copy: the format is a quoted constant in the mode body
+      (setq tabulated-list-format (copy-tree tabulated-list-format t))
+      (setf (cadr (aref tabulated-list-format 3)) width)
+      (tabulated-list-init-header))))
 
 (defun su-agents--pane-at-point ()
   "The row at point."
@@ -694,7 +715,7 @@ toggled, and group headings count the hidden services and devices.
 A Claude session's Status is one of:
   waiting  a prompt or dialog is open, and the Enter of a send answers it
   working  Claude is busy
-  asks     its turn ended asking you something, shown after ▸ in Name
+  asks     its turn ended asking you something, shown in Ask
   new      its turn ended, and you have not looked since
   asked    asks, but you have looked since
   done     its turn ended, and you have looked since
@@ -705,7 +726,8 @@ waiting and asks as ⚑, new as ✓.
   (setq tabulated-list-format [("Pane" 14 nil)
                                ("Kind" 8 nil)
                                ("Status" 12 nil)
-                               ("Name" 0 nil)])
+                               ("Name" 4 nil)
+                               ("Ask" 0 nil)])
   (setq tabulated-list-padding 1)
   (tabulated-list-init-header))
 
