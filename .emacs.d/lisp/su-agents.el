@@ -107,14 +107,113 @@ neither is the pane's session."
           (puthash (match-string 1 tmux) session sessions))))
     sessions))
 
+(defvar su-agents--seen (make-hash-table :test 'equal)
+  "When you last looked at each pane, in epoch seconds, by pane id.")
+
+(defconst su-agents--loaded-at (float-time)
+  "When this file was loaded: what finished before then counts as seen.")
+
+(defun su-agents--seen-at (pane-id)
+  "When you last looked at PANE-ID."
+  (gethash pane-id su-agents--seen su-agents--loaded-at))
+
+(defun su-agents-mark-seen (pane-id)
+  "Note that you are looking at PANE-ID now, and show it."
+  (puthash pane-id (float-time) su-agents--seen)
+  (su-agents--schedule-reread))
+
+(defconst su-agents--request-regexp
+  (concat "\\?[*_`)\"' ]*\\'\\|"
+          (regexp-opt '("need you to" "tell me" "let me know" "want me to" "should i "
+                        "shall i " "your call" "your go" "waiting for you" "up to you"
+                        "do you want" "would you like")))
+  "A line that asks you something: it ends in a question mark, or makes a request.")
+
+(defun su-agents--request (text)
+  "The line of TEXT asking you something, among its last five, or nil."
+  (let ((case-fold-search t))
+    (seq-find (lambda (line) (string-match-p su-agents--request-regexp line))
+              (reverse (last (mapcar (lambda (line)
+                                       (string-trim (replace-regexp-in-string "\\*\\*" "" line)))
+                                     (seq-remove #'string-blank-p (split-string text "\n")))
+                             5)))))
+
+(defun su-agents--last-text (session-id)
+  "The text of SESSION-ID's last assistant message, or nil.
+Read from the end of its transcript, which a finished turn follows
+with bookkeeping lines; tool results make lines long, so it reads
+256KB."
+  (when-let* ((dir (su-agents--session-dir session-id))
+              (file (format "%s%s.jsonl" dir session-id))
+              (size (file-attribute-size (file-attributes file))))
+    (with-temp-buffer
+      (insert-file-contents file nil (max 0 (- size 262144)) size)
+      (goto-char (point-max))
+      (let (text)
+        (while (and (not text) (zerop (forward-line -1)) (not (bobp)))
+          (let ((entry (ignore-error json-parse-error
+                         ;; The first line read can be cut short
+                         (json-parse-string (buffer-substring (point) (line-end-position))
+                                            :object-type 'plist :null-object nil
+                                            :false-object nil :array-type 'list))))
+            (when (and (equal (plist-get entry :type) "assistant")
+                       (not (plist-get entry :isSidechain)))
+              (setq text (mapconcat (lambda (block) (or (plist-get block :text) ""))
+                                    (plist-get (plist-get entry :message) :content)
+                                    "\n")))))
+        text))))
+
+(defvar su-agents--requests (make-hash-table :test 'equal)
+  "Each idle session's request line, by session id, as (TIME . LINE).
+TIME is the registry's statusUpdatedAt it was read at, so a session
+is read again only when it finishes another turn.")
+
+(defun su-agents--session-request (session)
+  "The line of idle registry SESSION's last message asking you something."
+  (let* ((id (plist-get session :sessionId))
+         (time (plist-get session :statusUpdatedAt))
+         (cached (gethash id su-agents--requests)))
+    (if (equal (car cached) time)
+        (cdr cached)
+      (cdr (puthash id (cons time (su-agents--request (or (su-agents--last-text id) "")))
+                    su-agents--requests)))))
+
+(defun su-agents--session-state (pane-id session)
+  "The state of registry SESSION in PANE-ID, from Claude and from you.
+Claude reports waiting (a prompt or dialog is open), busy or idle.  An
+idle session's last message asking you something makes it asks, or
+asked once you have looked; otherwise it is new until you look, then
+done."
+  (pcase (plist-get session :status)
+    ("waiting" "waiting")
+    ("busy" "working")
+    ("idle" (let ((seen (> (su-agents--seen-at pane-id)
+                           (/ (plist-get session :statusUpdatedAt) 1000.0))))
+              (if (su-agents--session-request session)
+                  (if seen "asked" "asks")
+                (if seen "done" "new"))))))
+
 (defun su-agents--state (row)
-  "ROW's agent state: waiting, working or done; nil when it has none."
+  "ROW's agent state, or nil when it has none.
+For a Claude session see `su-agents--session-state'; a subagent is
+running or done."
   (pcase (plist-get row :kind)
-    ('claude (pcase (plist-get (plist-get row :status) :status)
-               ("waiting" "waiting")
-               ("busy" "working")
-               ("idle" "done")))
+    ('claude (and (plist-get row :status)
+                  (su-agents--session-state (plist-get row :id) (plist-get row :status))))
     ('subagent (plist-get (plist-get row :status) :state))))
+
+(defun su-agents--note-viewed ()
+  "Mark as seen the panes your tmux clients show, if any session needs it.
+A turn that ends while you watch its pane is one you have seen.  Called
+from the re-read itself, so it records without scheduling another."
+  (let (unseen)
+    (maphash (lambda (pane-id session)
+               (when (member (su-agents--session-state pane-id session) '("new" "asks"))
+                 (setq unseen t)))
+             su-agents--sessions)
+    (when unseen
+      (dolist (pane-id (process-lines "tmux" "list-clients" "-F" "#{pane_id}"))
+        (puthash pane-id (float-time) su-agents--seen)))))
 
 (defun su-agents--state-time (row)
   "When ROW's agent state last changed, in epoch seconds."
@@ -122,16 +221,22 @@ neither is the pane's session."
     ('claude (/ (plist-get (plist-get row :status) :statusUpdatedAt) 1000.0))
     ('subagent (plist-get (plist-get row :status) :time))))
 
-(defvar su-agents--subagents-dirs (make-hash-table :test 'equal)
-  "Each session's transcript directory for subagents, once found.")
+(defvar su-agents--session-dirs (make-hash-table :test 'equal)
+  "Each session's project directory under ~/.claude/projects, once found.")
+
+(defun su-agents--session-dir (session-id)
+  "The project directory with SESSION-ID's transcript, <id>.jsonl, or nil."
+  (or (gethash session-id su-agents--session-dirs)
+      (when-let* ((file (car (file-expand-wildcards
+                              (expand-file-name (format "~/.claude/projects/*/%s.jsonl"
+                                                        session-id))))))
+        (puthash session-id (file-name-directory file) su-agents--session-dirs))))
 
 (defun su-agents--subagents-dir (session-id)
   "The directory with SESSION-ID's subagent transcripts and .meta.json files."
-  (or (gethash session-id su-agents--subagents-dirs)
-      (when-let* ((dir (car (file-expand-wildcards
-                             (expand-file-name (format "~/.claude/projects/*/%s/subagents"
-                                                       session-id))))))
-        (puthash session-id (file-name-as-directory dir) su-agents--subagents-dirs))))
+  (when-let* ((dir (su-agents--session-dir session-id))
+              (subagents (format "%s%s/subagents/" dir session-id)))
+    (and (file-directory-p subagents) subagents)))
 
 (defun su-agents--subagent-meta (session-id agent)
   "The .meta.json plist Claude wrote for subagent AGENT of SESSION-ID, or nil."
@@ -189,6 +294,7 @@ orchestrator's worktree, like reviewers and verifiers, are left out."
 Cheap: the registry and the subagent records, no tmux."
   (make-directory su-agents-status-dir t)
   (setq su-agents--sessions (su-agents--read-sessions))
+  (su-agents--note-viewed)
   (let ((rows (mapcar (lambda (pane)
                         (if (eq (plist-get pane :kind) 'claude)
                             (append (list :status (gethash (plist-get pane :id) su-agents--sessions))
@@ -250,7 +356,8 @@ ask first."
                (not (y-or-n-p (format "%s is waiting on a prompt, and Enter may answer it.  Send anyway? "
                                       (su-agents-describe row)))))
       (user-error "Not sent"))
-    (su-tmux-send pane-id text)))
+    (su-tmux-send pane-id text)
+    (su-agents-mark-seen pane-id)))
 
 ;;; Dashboard
 
@@ -269,9 +376,10 @@ ask first."
      (if-let* ((state (su-agents--state row)))
          (propertize (format "%s %s" state (su-agents--age (su-agents--state-time row)))
                      'face (pcase state
-                             ("waiting" 'error)
+                             ((or "waiting" "asks") 'error)
                              ("working" 'warning)
-                             (_ 'success)))
+                             ("new" 'success)
+                             (_ 'shadow)))
        "-"))
     ((or 'service 'device) "running")
     (_ "")))
@@ -280,7 +388,10 @@ ask first."
   "The What column for ROW: the task, service or device it runs."
   (pcase (plist-get row :kind)
     ;; Claude prefixes its title with a spinner or a ✳
-    ('claude (replace-regexp-in-string "\\`[^[:alnum:]]+ " "" (plist-get row :title)))
+    ('claude (let ((title (replace-regexp-in-string "\\`[^[:alnum:]]+ " "" (plist-get row :title))))
+               (if (member (su-agents--state row) '("asks" "asked"))
+                   (format "%s ▸ %s" title (su-agents--session-request (plist-get row :status)))
+                 title)))
     ('subagent (let ((meta (plist-get row :meta)))
                  (string-join (delq nil (list (plist-get (plist-get row :status) :type)
                                               (plist-get meta :description)))
@@ -415,12 +526,15 @@ window on a group heading, which is no row, stays on its line."
 (defun su-agents-jump ()
   "Switch tmux to the pane at point.  `prefix e' in tmux comes back."
   (interactive)
-  (su-tmux-jump (plist-get (su-agents--pane-at-point) :target)))
+  (let ((target (plist-get (su-agents--pane-at-point) :target)))
+    (su-tmux-jump target)
+    (su-agents-mark-seen target)))
 
 (defun su-agents-view ()
   "Show the output of the pane at point in an Emacs buffer."
   (interactive)
   (let ((pane (su-agents--pane-at-point)))
+    (su-agents-mark-seen (plist-get pane :target))
     (su-tmux-view (plist-get pane :target)
                   (format "%s:%s %s" (plist-get pane :session) (plist-get pane :window)
                           (su-agents--what pane)))))
@@ -576,6 +690,17 @@ Claude session with any, this asks which one."
   "Dashboard over the Claude sessions, services and devices in tmux.
 One group per worktree; services, devices and shells are hidden until
 toggled, and group headings count the hidden services and devices.
+
+A Claude session's Status is one of:
+  waiting  a prompt or dialog is open, and the Enter of a send answers it
+  working  Claude is busy
+  asks     its turn ended asking you something, shown after ▸ in What
+  new      its turn ended, and you have not looked since
+  asked    asks, but you have looked since
+  done     its turn ended, and you have looked since
+Jumping to a pane, viewing it, sending to it, or having it on screen
+in tmux when the turn ends counts as looking.  The mode line counts
+waiting and asks as ⚑, new as ✓.
 \\{su-agents-mode-map}"
   (setq tabulated-list-format [("Pane" 14 nil)
                                ("Kind" 8 nil)
@@ -613,16 +738,22 @@ toggled, and group headings count the hidden services and devices.
       (su-agents-refresh))))
 
 (defun su-agents--mode-line ()
-  "Mode line text counting the agents waiting for you, or nil for none."
-  (let ((waiting 0))
-    (maphash (lambda (_pane session)
-               (when (equal (plist-get session :status) "waiting")
-                 (setq waiting (1+ waiting))))
+  "Mode line text counting the agents that need you, or nil for none.
+⚑ counts those waiting on a prompt or asking you something, ✓ those
+with a result you have not looked at."
+  (let ((need 0) (new 0))
+    (maphash (lambda (pane-id session)
+               (pcase (su-agents--session-state pane-id session)
+                 ((or "waiting" "asks") (setq need (1+ need)))
+                 ("new" (setq new (1+ new)))))
              su-agents--sessions)
-    (when (> waiting 0)
-      (propertize (format " ⚑%d " waiting)
-                  'face 'error
-                  'help-echo "Agents waiting for you; mouse-1 opens the dashboard"
+    (when (> (+ need new) 0)
+      (propertize (concat " "
+                          (and (> need 0) (propertize (format "⚑%d" need) 'face 'error))
+                          (and (> need 0) (> new 0) " ")
+                          (and (> new 0) (propertize (format "✓%d" new) 'face 'success))
+                          " ")
+                  'help-echo "Agents that need you; mouse-1 opens the dashboard"
                   'mouse-face 'mode-line-highlight
                   'local-map (make-mode-line-mouse-map 'mouse-1 #'su-agents)))))
 
