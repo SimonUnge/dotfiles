@@ -385,7 +385,7 @@ ask first."
     (_ "")))
 
 (defun su-agents--what (row)
-  "The What column for ROW: the task, service or device it runs."
+  "The Name column for ROW: the task, service or device it runs."
   (pcase (plist-get row :kind)
     ;; Claude prefixes its title with a spinner or a ✳
     ('claude (let ((title (replace-regexp-in-string "\\`[^[:alnum:]]+ " "" (plist-get row :title))))
@@ -694,7 +694,7 @@ toggled, and group headings count the hidden services and devices.
 A Claude session's Status is one of:
   waiting  a prompt or dialog is open, and the Enter of a send answers it
   working  Claude is busy
-  asks     its turn ended asking you something, shown after ▸ in What
+  asks     its turn ended asking you something, shown after ▸ in Name
   new      its turn ended, and you have not looked since
   asked    asks, but you have looked since
   done     its turn ended, and you have looked since
@@ -705,7 +705,7 @@ waiting and asks as ⚑, new as ✓.
   (setq tabulated-list-format [("Pane" 14 nil)
                                ("Kind" 8 nil)
                                ("Status" 12 nil)
-                               ("What" 0 nil)])
+                               ("Name" 0 nil)])
   (setq tabulated-list-padding 1)
   (tabulated-list-init-header))
 
