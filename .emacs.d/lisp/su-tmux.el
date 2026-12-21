@@ -74,17 +74,21 @@ pane titles `bin/stack' sets do not survive the shell retitling them."
 (defun su-tmux-list-panes (callback)
   "List every tmux pane asynchronously, then call CALLBACK with the plists.
 One process runs both `tmux list-panes' and `ps', so a refresh costs a
-single fork whatever the number of panes."
+single fork whatever the number of panes.  Returns the process."
   (let ((buffer (generate-new-buffer " *su-tmux-list*")))
     (make-process
      :name "su-tmux-list"
      :buffer buffer
      :noquery t
      :connection-type 'pipe
+     ;; ps lists only the children of the panes' shells: the whole
+     ;; process table is megabytes of java command lines.  ps exits 1
+     ;; when no pane has a child, which is not a failure.
      :command (list "sh" "-c"
-                    (format "tmux list-panes -a -F %s && echo %s && ps -eo pid=,ppid=,args="
+                    (format "panes=$(tmux list-panes -a -F %s) && printf '%%s\\n' \"$panes\" && echo %s && { ps -o pid=,ppid=,args= --ppid \"$(printf '%%s\\n' \"$panes\" | cut -f%d | paste -sd, -)\" || [ $? -eq 1 ]; }"
                             (shell-quote-argument (su-tmux--format))
-                            su-tmux--separator))
+                            su-tmux--separator
+                            (1+ (/ (seq-position su-tmux--fields :pid) 2))))
      :sentinel
      (lambda (process _event)
        (unless (process-live-p process)
@@ -123,8 +127,8 @@ Emacs and the agents usually share one."
 
 (defun su-tmux-send (pane-id text)
   "Type TEXT into PANE-ID as one bracketed paste, then press Enter.
-A paste keeps multi-line TEXT as one input instead of sending a line
-at a time, and `send-keys -l' would read words like C-c as keys."
+A paste keeps multi-line TEXT as one input; typed with `send-keys',
+each newline would press Enter and submit a line at a time."
   (with-temp-buffer
     (insert text)
     (unless (zerop (call-process-region (point-min) (point-max) "tmux" nil t nil
