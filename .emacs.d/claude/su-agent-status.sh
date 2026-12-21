@@ -37,7 +37,12 @@ root_of() { git -C "$1" rev-parse --show-toplevel 2>/dev/null; }
 
 if [ -n "$agent" ]; then
   file="$dir/$pane-$agent.json"
-  old=$(cat "$file" 2>/dev/null || echo '{}')
+  # A subagent already running when this hook was installed has no
+  # SubagentStart record; its first event starts one
+  old=$(cat "$file" 2>/dev/null ||
+        printf '%s' "$input" | jq -c --arg pane "$TMUX_PANE" --argjson time "$now" \
+          '{pane: $pane, agent: .agent_id, type: .agent_type, state: "running",
+            time: $time, start_root: "", roots: []}')
   case "$event" in
     SubagentStart)
       write "$file" --arg pane "$TMUX_PANE" --argjson time "$now" \
