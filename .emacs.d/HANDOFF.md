@@ -1,7 +1,7 @@
 # Emacs as the control panel for Claude agents: handoff
 
-State on 2026-12-21. Branch `emacs-agents` in `~/git/dotfiles`, 23 commits on top of
-`master`, not merged or pushed. `~/.emacs.d` is a symlink to this directory, so whatever
+State on 2026-12-22. Branch `emacs-agents` in `~/git/dotfiles`, on top of `master`
+(`git log master..emacs-agents`), not merged or pushed. `~/.emacs.d` is a symlink to this directory, so whatever
 is checked out here is live after an Emacs restart.
 
 ## What it is
@@ -12,12 +12,17 @@ agent does ever waits for Emacs: every signal from the agents is a file Emacs re
 it is free.
 
 - **Dashboard**, `C-c a`, `lisp/su-agents.el`. Columns Status, Name, Repo, Ask. Claude
-  sessions are grouped by how much they need you (Needs you, Working, Idle), newest
-  first, with their running subagents indented under them (finished ones are hidden);
-  sessions idle over a day are dimmed.
-  Repo is the origin's name, so clones and worktrees of cloud all say `cloud`. After
-  the sessions, one group per worktree for cloud-scaffold services, simulated devices
-  and shells, hidden by default and counted in the heading.
+  sessions are grouped by how much they need you: Needs you (waiting, asks, new, then
+  asked, newest first within each), Working, and Idle (newest first). An `asked` over a
+  day old drops to Idle. Running subagents are indented under their session, whatever
+  worktree they work in; finished ones are hidden, but kept in the model because review's
+  `S` uses them to find a worktree's owner. Sessions idle over a day
+  (`su-agents-stale-after`) are dimmed. Repo is the last part of the origin URL, read
+  from the git config, so the clones `cloud-3`, `cloud-4` and every worktree say `cloud`.
+  Name and Repo are fitted to their longest cell and truncated with `…` (tabulated-list
+  only truncates at the window edge). After the sessions, one group per worktree for
+  cloud-scaffold services, simulated devices and shells, hidden by default and counted
+  in the heading.
 - **Review**, `r` on a dashboard row or `C-c r`, `lisp/su-review.el`. A Magit diff of a
   worktree against its merge-base with `origin/HEAD`, with GitHub-style local comments.
   `S` sends `/address-review <file> <worktree>` to the agent that owns the work.
@@ -35,7 +40,8 @@ reply, `R` resolve, `S` submit, `O` open the comments file. A comment is written
 compose buffer: `C-c C-c` saves, `C-c C-k` cancels.
 
 Mode line: `⚑N` agents blocked on you (`waiting` or `asks`), `✓N` results you have not
-looked at (`new`).
+looked at (`new`). It leaves out `asked` on purpose, so ⚑ only counts what you have not
+seen, even though the dashboard lists `asked` under Needs you.
 
 ## Where each piece of information comes from
 
@@ -105,8 +111,16 @@ that is `waiting` asks first, because the Enter could answer its prompt.
 - Ideas not built: a one or two sentence description per session (first sentence of
   the last message, or a small model summary). `C-u C-c r` to review a range other than
   the merge-base.
-- The layout by attention replaced grouping by worktree on 2026-12-22, as a trial. The
-  worktree name now only shows in stack group headings and in `r`'s PR prompt.
+- The layout by attention replaced grouping by worktree on 2026-12-22 (`10e6e20`), as
+  a trial; reverting that commit brings the old layout back. The worktree name now only
+  shows in stack group headings and in `r`'s PR prompt.
+- A subagent is `done` only when `SubagentStop` fires. If an interrupted one never gets
+  it, its row stays `running`. Hiding subagents of idle sessions is no fix, since
+  background subagents outlive their orchestrator's turn; a time limit would be.
+- Dimming only redraws when a row's text changes. Since the Status age changes too
+  (`23h` to `1d`), that happens about when it should.
+- Old session-level records from the earlier hook (`141.json`, `4.json`, `5.json` in
+  `~/.cache/su-agents/`) are left over; nothing reads them.
 
 ## Testing, and a trap
 
@@ -120,6 +134,10 @@ sessions in a scratch tmux session `su-test`, killed afterwards.
   at all (bare `file-notify` test, any filesystem), while Simon's daemon received them
   normally (checked through the emacs MCP server). File-watch logic was then tested with
   synthetic events.
+- The layout by attention was tested against the live dashboard through the emacs MCP
+  server (`load-file`, then `su-agents--reread`), and the group ordering against
+  synthetic session rows. In such a test, set seen times explicitly: anything that
+  finished before the file was loaded counts as seen, so `asks` reads as `asked`.
 - A review of the branch by a fresh agent found 15 issues; the important ones are fixed
   (commits `e7b28fe`, `bb9534a`), the rest are in the gaps above.
 
