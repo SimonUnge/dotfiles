@@ -1,8 +1,11 @@
 # Emacs as the control panel for Claude agents: handoff
 
 State on 2026-12-22. Branch `emacs-agents` in `~/git/dotfiles`, on top of `master`
-(`git log master..emacs-agents`), not merged or pushed. `~/.emacs.d` is a symlink to this directory, so whatever
-is checked out here is live after an Emacs restart.
+(`git log master..emacs-agents`), pushed to `origin/emacs-agents`, not merged and no PR.
+SSH to GitHub fails from the agent sandbox; agents push over HTTPS with
+`git -c credential.helper='!gh auth git-credential' push https://github.com/SimonUnge/dotfiles.git ...`.
+`~/.emacs.d` is a symlink to this directory, so whatever is checked out here is live
+after an Emacs restart.
 
 ## What it is
 
@@ -70,7 +73,9 @@ was right both times. That is why the hook only records subagents now.
 - `~/.claude/skills/address-review` is a symlink to `claude/skills/address-review`.
 - `~/.config/kiro-cli/emacs-mcp.py` (the `emacs` MCP server) has a 5s timeout on
   `emacsclient`, so a busy Emacs fails the agent's tool call instead of hanging it.
-- `.tmux.conf` (in this repo): `set-clipboard on`, `extended-keys on`, and
+- `.tmux.conf` (in this repo): `set-clipboard on`, `extended-keys on`,
+  `renumber-windows on` (window numbers in the dashboard's prompts shift; pane ids,
+  which jump and send use, do not), and
   `bind e` = back to the pane `@su-return` that `su-tmux-jump` saved.
 - Backups of the config before all this and of every `settings.json` version:
   `~/backups/emacs-config-2026-12-20/`.
