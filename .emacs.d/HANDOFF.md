@@ -151,9 +151,10 @@ sessions in a scratch tmux session `su-test`, killed afterwards.
 - On 2026-12-22 Simon's daemon died during a `load-file` of `su-agents.el` through the
   emacs MCP server, with no core dump or journal entry. The same code then ran fine in a
   batch Emacs against the live tmux and registry (first render 0.01s, re-read 0.06s), so
-  the cause is unknown. An `emacsclient` call with the daemon gone starts a new one
-  through the alternate editor, which is how a fresh daemon appeared. Prefer a batch
-  Emacs for checking new code, and reload the daemon only once that passes.
+  the cause is unknown. Simon's daemon is named `orchestrator` (`emacsclient -c -s
+  orchestrator`); a plain `emacsclient` with no `-s` starts a stray default daemon
+  through the alternate editor, which happened while checking. Prefer a batch Emacs for
+  checking new code, and reload the daemon only once that passes.
 - A review of the branch by a fresh agent found 15 issues; the important ones are fixed
   (commits `e7b28fe`, `bb9534a`), the rest are in the gaps above.
 
