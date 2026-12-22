@@ -2,9 +2,11 @@
 ;;; Commentary:
 ;; One buffer listing every tmux pane worth knowing about: Claude
 ;; sessions with their state, the subagents they launched into worktrees
-;; of their own, cloud-scaffold services, simulated devices.  Rows are
-;; grouped by worktree.  From a row you can jump to the pane in tmux,
-;; view its output, send it a prompt, kill it, or review its work.
+;; of their own, cloud-scaffold services, simulated devices.  Sessions
+;; are grouped by how much they need you, each with its subagents under
+;; it; services and devices by worktree.  From a row you can jump to
+;; the pane in tmux, view its output, send it a prompt, kill it, or
+;; review its work.
 ;;
 ;; A session's state comes from Claude's own registry,
 ;; ~/.claude/sessions/<pid>.json, which records each session's tmux
@@ -255,11 +257,11 @@ it made itself."
                                       (plist-get record :roots))))))
 
 (defun su-agents--subagents (claude-rows)
-  "Rows for subagents of CLAUDE-ROWS with a worktree of their own.
+  "Rows for the subagents of CLAUDE-ROWS, running or done.
 Records of a session that is no longer the pane's are deleted.  A
 subagent has no pane; its row points at its orchestrator's, the
-:target that jumping and sending use.  Subagents working in their
-orchestrator's worktree, like reviewers and verifiers, are left out."
+:target that jumping and sending use.  Its :root is a worktree of
+its own if it has one, else its orchestrator's."
   (seq-keep
    (lambda (file)
      (string-match "\\`\\([0-9]+\\)-" (file-name-nondirectory file))
@@ -270,7 +272,8 @@ orchestrator's worktree, like reviewers and verifiers, are left out."
            (progn (delete-file file) nil)
          (when-let* ((orchestrator (seq-find (lambda (row) (equal (plist-get row :id) pane-id))
                                              claude-rows))
-                     (root (su-agents--subagent-root record orchestrator)))
+                     (root (or (su-agents--subagent-root record orchestrator)
+                               (plist-get orchestrator :root))))
            (list :kind 'subagent
                  :id (concat pane-id "/" (plist-get record :agent))
                  :target pane-id
@@ -403,28 +406,121 @@ ask first."
       (su-agents--session-request (plist-get row :status))
     ""))
 
-(defconst su-agents--name-max-width 40
-  "The Name column fits its longest name up to this many columns.")
+(defvar su-agents--repos (make-hash-table :test 'equal)
+  "The repository name of each worktree root, once worked out.")
 
-(defconst su-agents--kinds '(claude subagent service device shell)
-  "Every kind of row, in the order a group lists them.")
+(defun su-agents--repo (root)
+  "The name of the repository worktree ROOT belongs to.
+That is the last part of its origin URL, so the clones cloud-3 and
+cloud-4 and every worktree of them are all cloud.  Read from the git
+config, which a linked worktree shares with its repository: its .git
+is a file pointing at <repo>/.git/worktrees/<name>.  Without an
+origin, or outside any repository, the directory's name."
+  (with-memoization (gethash root su-agents--repos)
+    (let* ((dot-git (expand-file-name ".git" root))
+           (common (if (file-regular-p dot-git)
+                       (with-temp-buffer
+                         (insert-file-contents dot-git)
+                         (string-match "\\`gitdir: \\(.*\\)" (buffer-string))
+                         ;; <common>/worktrees/<name>
+                         (file-name-directory
+                          (directory-file-name
+                           (file-name-directory
+                            (expand-file-name (match-string 1 (buffer-string)) root)))))
+                     dot-git))
+           (config (expand-file-name "config" common))
+           (url (when (file-exists-p config)
+                  (with-temp-buffer
+                    (insert-file-contents config)
+                    (and (re-search-forward "^\\[remote \"origin\"\\]" nil t)
+                         (re-search-forward "^[ \t]*url[ \t]*=[ \t]*\\(.+?\\)[ \t]*$"
+                                            (save-excursion (or (re-search-forward "^\\[" nil t)
+                                                                (point-max)))
+                                            t)
+                         (match-string 1))))))
+      (if url
+          (string-remove-suffix ".git" (file-name-nondirectory (directory-file-name url)))
+        (file-name-nondirectory root)))))
 
-(defun su-agents--sort-key (pane)
-  "Claude sessions and subagents first, then services, devices and shells.
-Within a kind, by session and window."
-  (list (seq-position su-agents--kinds (plist-get pane :kind))
-        (plist-get pane :session)
-        (string-to-number (plist-get pane :window))))
+(defcustom su-agents-stale-after 86400
+  "Seconds after which a finished session or subagent is shown dimmed."
+  :type 'number)
 
-(defun su-agents--key< (a b)
-  "Compare sort keys A and B element by element."
-  (let (result decided)
-    (while (and a (not decided))
-      (let ((x (pop a)) (y (pop b)))
-        (unless (equal x y)
-          (setq decided t
-                result (if (stringp x) (string< x y) (< x y))))))
-    result))
+(defun su-agents--stale-p (row)
+  "Non-nil if ROW finished more than `su-agents-stale-after' seconds ago."
+  (and (member (su-agents--state row) '("done" "asked"))
+       (> (- (float-time) (su-agents--state-time row)) su-agents-stale-after)))
+
+(defconst su-agents--attention
+  '(("Needs you" "waiting" "asks" "new" "asked")
+    ("Working" "working")
+    ("Idle" "asked" "done" nil))
+  "The session groups, in order, with the states that put a session in each.
+Sessions needing you are in the order of these states, newest first
+within a state; idle ones are newest first.  A session in asked needs
+you until it is stale, then it is idle; see `su-agents--group-of'.  A
+Claude pane without a registry entry has no state and counts as idle.")
+
+(defun su-agents--group-of (row)
+  "The heading in `su-agents--attention' of the group session ROW belongs in."
+  (let ((state (su-agents--state row)))
+    (if (and (equal state "asked") (su-agents--stale-p row))
+        "Idle"
+      (car (seq-find (lambda (group) (member state (cdr group))) su-agents--attention)))))
+
+(defconst su-agents--column-caps '((1 . 40) (2 . 24))
+  "Columns fitted to their longest cell, as (INDEX . MOST-WIDTH).")
+
+(defun su-agents--entry (row)
+  "ROW as a `tabulated-list' entry.  A subagent is indented under its orchestrator."
+  ;; `tabulated-list-print' truncates a cell only at the window edge
+  (let ((name (truncate-string-to-width
+               (if (eq (plist-get row :kind) 'subagent)
+                   (concat "└ " (su-agents--what row))
+                 (su-agents--what row))
+               (alist-get 1 su-agents--column-caps) nil nil "…"))
+        (repo (truncate-string-to-width (su-agents--repo (plist-get row :root))
+                                        (alist-get 2 su-agents--column-caps) nil nil "…")))
+    (list (plist-get row :id)
+          (vector (su-agents--status-cell row)
+                  (if (su-agents--stale-p row) (propertize name 'face 'shadow) name)
+                  (if (su-agents--stale-p row) (propertize repo 'face 'shadow) repo)
+                  (su-agents--ask row)))))
+
+(defun su-agents--newest-first (rows)
+  "ROWS sorted by when their state last changed, newest first."
+  (sort rows (lambda (a b)
+               (> (if (su-agents--state a) (su-agents--state-time a) 0)
+                  (if (su-agents--state b) (su-agents--state-time b) 0)))))
+
+(defun su-agents--session-groups ()
+  "The Claude sessions grouped by how much they need you, newest first.
+Each session's running subagents follow it, newest first."
+  (let ((sessions (seq-filter (lambda (row) (eq (plist-get row :kind) 'claude)) su-agents--panes))
+        ;; A finished subagent is history; its session's state tells what came of it
+        (subagents (seq-filter (lambda (row) (and (eq (plist-get row :kind) 'subagent)
+                                                  (equal (su-agents--state row) "running")))
+                               su-agents--panes)))
+    (seq-keep (pcase-lambda (`(,heading . ,states))
+                (when-let* ((members (seq-filter (lambda (row) (equal (su-agents--group-of row) heading))
+                                                 sessions)))
+                  (cons (propertize heading 'face 'bold)
+                        (mapcan (lambda (session)
+                                  (mapcar #'su-agents--entry
+                                          (cons session
+                                                (su-agents--newest-first
+                                                 (seq-filter (lambda (sub)
+                                                               (equal (plist-get sub :target)
+                                                                      (plist-get session :id)))
+                                                             subagents)))))
+                                (if (equal heading "Idle")
+                                    (su-agents--newest-first members)
+                                  ;; `sort' is stable: newest first within each state
+                                  (sort (su-agents--newest-first members)
+                                        (lambda (a b)
+                                          (< (seq-position states (su-agents--state a))
+                                             (seq-position states (su-agents--state b))))))))))
+              su-agents--attention)))
 
 (defun su-agents--hidden-p (pane)
   "Non-nil if PANE's kind is one the dashboard leaves out."
@@ -435,7 +531,7 @@ Within a kind, by session and window."
   (seq-some (lambda (pane) (memq (plist-get pane :kind) kinds)) panes))
 
 (defun su-agents--worktree-name (root)
-  "Short name of worktree ROOT for a group heading.
+  "Short name of worktree ROOT.
 Claude's isolation worktrees are <repo>/.claude/worktrees/agent-<id>;
 those are named after their repo and a short id."
   (if (string-match "/\\([^/]+\\)/\\.claude/worktrees/agent-\\([[:alnum:]]\\{8\\}\\)" root)
@@ -443,7 +539,8 @@ those are named after their repo and a short id."
     (file-name-nondirectory root)))
 
 (defun su-agents--heading (root panes)
-  "The heading of ROOT's group, counting the hidden services and devices in PANES."
+  "The heading of ROOT's stack group.
+It counts the hidden services and devices in PANES."
   (let ((counts (seq-keep (lambda (kind)
                             (let ((n (seq-count (lambda (pane)
                                                   (and (eq (plist-get pane :kind) kind)
@@ -456,39 +553,30 @@ those are named after their repo and a short id."
             (when counts
               (propertize (format "  (%s hidden)" (string-join counts ", ")) 'face 'shadow)))))
 
-(defun su-agents--entry (pane)
-  "PANE as a `tabulated-list' entry."
-  (list (plist-get pane :id)
-        (vector (format "%s:%s" (plist-get pane :session) (plist-get pane :window))
-                (symbol-name (plist-get pane :kind))
-                (su-agents--status-cell pane)
-                (su-agents--what pane)
-                (su-agents--ask pane))))
-
-(defun su-agents--groups ()
-  "The panes as one group per worktree, worktrees with a Claude first.
-A worktree is left out when nothing in it would show and it runs no
+(defun su-agents--stack-groups ()
+  "The services, devices and shells as one group per worktree, by name.
+A worktree is left out when none of them would show and it runs no
 stack, so stray shells do not add empty groups."
   (let ((groups (seq-filter
                  (pcase-lambda (`(,_root . ,panes))
                    (or (seq-remove #'su-agents--hidden-p panes)
                        (su-agents--has-kind-p '(service device) panes)))
-                 (seq-group-by (lambda (pane) (plist-get pane :root)) su-agents--panes))))
+                 (seq-group-by (lambda (pane) (plist-get pane :root))
+                               (seq-remove (lambda (pane) (memq (plist-get pane :kind) '(claude subagent)))
+                                           su-agents--panes)))))
     (mapcar (pcase-lambda (`(,root . ,panes))
               (cons (su-agents--heading root panes)
                     (mapcar #'su-agents--entry
                             (sort (seq-remove #'su-agents--hidden-p panes)
                                   (lambda (a b)
-                                    (su-agents--key< (su-agents--sort-key a)
-                                                     (su-agents--sort-key b)))))))
-            (sort groups
-                  (pcase-lambda (`(,root-a . ,panes-a) `(,root-b . ,panes-b))
-                    (let ((claude-a (su-agents--has-kind-p '(claude subagent) panes-a))
-                          (claude-b (su-agents--has-kind-p '(claude subagent) panes-b)))
-                      (if (eq (not claude-a) (not claude-b))
-                          (string< (file-name-nondirectory root-a)
-                                   (file-name-nondirectory root-b))
-                        claude-a)))))))
+                                    (< (seq-position '(service device shell) (plist-get a :kind))
+                                       (seq-position '(service device shell) (plist-get b :kind))))))))
+            (sort groups (pcase-lambda (`(,a . ,_) `(,b . ,_))
+                           (string< (su-agents--worktree-name a) (su-agents--worktree-name b)))))))
+
+(defun su-agents--groups ()
+  "The dashboard groups: Claude sessions, then the stacks by worktree."
+  (append (su-agents--session-groups) (su-agents--stack-groups)))
 
 (defun su-agents--line-of (id)
   "Position of the dashboard row for pane ID, or nil."
@@ -516,7 +604,7 @@ window on a group heading, which is no row, stays on its line."
                                 (list window (tabulated-list-get-id) (line-number-at-pos))))
                             (get-buffer-window-list nil nil t))))
         (setq tabulated-list-groups groups)
-        (su-agents--fit-name-column groups)
+        (su-agents--fit-columns groups)
         (tabulated-list-print t)
         (pcase-dolist (`(,window ,id ,line) places)
           (set-window-point window (or (and id (su-agents--line-of id))
@@ -525,17 +613,23 @@ window on a group heading, which is no row, stays on its line."
                                          (forward-line (1- line))
                                          (point)))))))))
 
-(defun su-agents--fit-name-column (groups)
-  "Make the Name column as wide as the longest name in GROUPS, up to a cap."
-  (let ((width (min su-agents--name-max-width
-                    (apply #'max 4 (mapcan (pcase-lambda (`(,_ . ,entries))
-                                             (mapcar (lambda (entry) (string-width (aref (cadr entry) 3)))
-                                                     entries))
-                                           groups)))))
-    (unless (= width (cadr (aref tabulated-list-format 3)))
-      ;; A copy: the format is a quoted constant in the mode body
-      (setq tabulated-list-format (copy-tree tabulated-list-format t))
-      (setf (cadr (aref tabulated-list-format 3)) width)
+(defun su-agents--fit-columns (groups)
+  "Fit each column in `su-agents--column-caps' to its longest cell in GROUPS."
+  (let ((changed nil))
+    (pcase-dolist (`(,column . ,cap) su-agents--column-caps)
+      (let ((width (min cap
+                        (apply #'max (string-width (car (aref tabulated-list-format column)))
+                               (mapcan (pcase-lambda (`(,_ . ,entries))
+                                         (mapcar (lambda (entry) (string-width (aref (cadr entry) column)))
+                                                 entries))
+                                       groups)))))
+        (unless (= width (cadr (aref tabulated-list-format column)))
+          (unless changed
+            ;; A copy: the format is a quoted constant in the mode body
+            (setq tabulated-list-format (copy-tree tabulated-list-format t)
+                  changed t))
+          (setf (cadr (aref tabulated-list-format column)) width))))
+    (when changed
       (tabulated-list-init-header))))
 
 (defun su-agents--pane-at-point ()
@@ -709,8 +803,13 @@ Claude session with any, this asks which one."
 
 (define-derived-mode su-agents-mode tabulated-list-mode "Agents"
   "Dashboard over the Claude sessions, services and devices in tmux.
-One group per worktree; services, devices and shells are hidden until
-toggled, and group headings count the hidden services and devices.
+Claude sessions come first, grouped into Needs you (waiting, asks, new,
+asked under a day), Working and Idle, newest first, each with its
+running subagents indented under it.  Sessions finished more than a
+day ago are dimmed.
+Then one group per worktree for the services, devices and shells,
+which are hidden until toggled; their headings count the hidden
+services and devices.
 
 A Claude session's Status is one of:
   waiting  a prompt or dialog is open, and the Enter of a send answers it
@@ -723,10 +822,9 @@ Jumping to a pane, viewing it, sending to it, or having it on screen
 in tmux when the turn ends counts as looking.  The mode line counts
 waiting and asks as ⚑, new as ✓.
 \\{su-agents-mode-map}"
-  (setq tabulated-list-format [("Pane" 14 nil)
-                               ("Kind" 8 nil)
-                               ("Status" 12 nil)
+  (setq tabulated-list-format [("Status" 12 nil)
                                ("Name" 4 nil)
+                               ("Repo" 4 nil)
                                ("Ask" 0 nil)])
   (setq tabulated-list-padding 1)
   (tabulated-list-init-header))

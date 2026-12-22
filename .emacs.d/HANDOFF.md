@@ -1,6 +1,6 @@
 # Emacs as the control panel for Claude agents: handoff
 
-State on 2026-12-21. Branch `emacs-agents` in `~/git/dotfiles`, 21 commits on top of
+State on 2026-12-21. Branch `emacs-agents` in `~/git/dotfiles`, 23 commits on top of
 `master`, not merged or pushed. `~/.emacs.d` is a symlink to this directory, so whatever
 is checked out here is live after an Emacs restart.
 
@@ -11,10 +11,13 @@ with `emacsclient -t` frames inside tmux, watches them and talks to them. Nothin
 agent does ever waits for Emacs: every signal from the agents is a file Emacs reads when
 it is free.
 
-- **Dashboard**, `C-c a`, `lisp/su-agents.el`. Every tmux pane worth knowing about,
-  grouped by git worktree: Claude sessions with their state, subagents working in
-  worktrees of their own, cloud-scaffold services and simulated devices. The last two
-  are hidden by default and counted in the group heading.
+- **Dashboard**, `C-c a`, `lisp/su-agents.el`. Columns Status, Name, Repo, Ask. Claude
+  sessions are grouped by how much they need you (Needs you, Working, Idle), newest
+  first, with their running subagents indented under them (finished ones are hidden);
+  sessions idle over a day are dimmed.
+  Repo is the origin's name, so clones and worktrees of cloud all say `cloud`. After
+  the sessions, one group per worktree for cloud-scaffold services, simulated devices
+  and shells, hidden by default and counted in the heading.
 - **Review**, `r` on a dashboard row or `C-c r`, `lisp/su-review.el`. A Magit diff of a
   worktree against its merge-base with `origin/HEAD`, with GitHub-style local comments.
   `S` sends `/address-review <file> <worktree>` to the agent that owns the work.
@@ -99,10 +102,11 @@ that is `waiting` asks first, because the Enter could answer its prompt.
 - Not tested end to end: a subagent's permission prompt showing on its orchestrator's
   row; a hidden review buffer redrawing when shown (needs redisplay); "your tmux client
   was on that pane" counting as seen.
-- Ideas not built: a Name column from the registry plus a one or two sentence
-  description (first sentence of the last message, or a small model summary); Simon
-  decided a renamed Name column was enough for now. `C-u C-c r` to review a range other
-  than the merge-base.
+- Ideas not built: a one or two sentence description per session (first sentence of
+  the last message, or a small model summary). `C-u C-c r` to review a range other than
+  the merge-base.
+- The layout by attention replaced grouping by worktree on 2026-12-22, as a trial. The
+  worktree name now only shows in stack group headings and in `r`'s PR prompt.
 
 ## Testing, and a trap
 
