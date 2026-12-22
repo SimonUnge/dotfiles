@@ -54,6 +54,12 @@ case "$event" in
   SubagentStop)
     write --argjson old "$old" --argjson time "$now" '$old + {state: "done", time: $time}' ;;
   PostToolUse)
+    # SubagentStop also fires when a subagent's turn ends waiting on
+    # background work of its own; when that wakes it, it runs again
+    if [ "$(printf '%s' "$old" | jq -r .state)" = done ]; then
+      write --argjson old "$old" --argjson time "$now" '$old + {state: "running", time: $time}'
+      old=$(cat "$file")
+    fi
     target=$(field 'select(.tool_name | test("^(Edit|Write|NotebookEdit)$"))
                     | .tool_input.file_path // .tool_input.notebook_path')
     [ -n "$target" ] || exit 0

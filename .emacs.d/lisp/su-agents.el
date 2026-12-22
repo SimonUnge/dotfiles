@@ -182,13 +182,16 @@ is read again only when it finishes another turn.")
 
 (defun su-agents--session-state (pane-id session)
   "The state of registry SESSION in PANE-ID, from Claude and from you.
-Claude reports waiting (a prompt or dialog is open), busy or idle.  An
+Claude reports waiting (a prompt or dialog is open), busy, shell (the
+turn ended but background work runs, shown as background) or idle.  An
 idle session's last message asking you something makes it asks, or
 asked once you have looked; otherwise it is new until you look, then
 done."
   (pcase (plist-get session :status)
     ("waiting" "waiting")
     ("busy" "working")
+    ;; The turn ended, but a background shell, monitor or agent still runs
+    ("shell" "background")
     ("idle" (let ((seen (> (su-agents--seen-at pane-id)
                            (/ (plist-get session :statusUpdatedAt) 1000.0))))
               (if (su-agents--session-request session)
@@ -198,7 +201,7 @@ done."
 (defun su-agents--state (row)
   "ROW's agent state, or nil when it has none.
 For a Claude session see `su-agents--session-state'; a subagent is
-running or done."
+running, paused (on background work of its own) or done."
   (pcase (plist-get row :kind)
     ('claude (and (plist-get row :status)
                   (su-agents--session-state (plist-get row :id) (plist-get row :status))))
@@ -256,12 +259,47 @@ it made itself."
                                 (cons (plist-get record :start_root)
                                       (plist-get record :roots))))))
 
+(defvar su-agents--paused (make-hash-table :test 'equal)
+  "Each session's paused subagents, by session id, as (SIZE . IDS).
+SIZE is the size of the transcript they were read at, so a session is
+read again only when its transcript grows.")
+
+(defconst su-agents--paused-summary "is waiting on its own background work"
+  "How a task notification ends the summary of a subagent that has paused.")
+
+(defun su-agents--paused-agents (session-id)
+  "The ids of SESSION-ID's subagents that paused on background work of their own.
+SubagentStop fires for those as for finished ones, so the hook records
+them as done.  Claude then notifies the session with the agent's task
+id, and again with the same id when it resumes or finishes, so the
+latest notification for an id tells which it is."
+  (when-let* ((dir (su-agents--session-dir session-id))
+              (file (format "%s%s.jsonl" dir session-id))
+              (size (file-attribute-size (file-attributes file))))
+    (let ((cached (gethash session-id su-agents--paused)))
+      (if (equal (car cached) size)
+          (cdr cached)
+        (let ((latest (make-hash-table :test 'equal))
+              task
+              paused)
+          ;; The tags in order, so each summary pairs with the task id before it
+          (dolist (tag (process-lines-ignore-status
+                        "grep" "-oE" "<task-id>[^<]*</task-id>|<summary>[^<]*</summary>" file))
+            (if (string-match "\\`<task-id>\\(.*\\)</task-id>\\'" tag)
+                (setq task (match-string 1 tag))
+              (when task
+                (puthash task (string-search su-agents--paused-summary tag) latest))))
+          (maphash (lambda (id is-paused) (when is-paused (push id paused))) latest)
+          (cdr (puthash session-id (cons size paused) su-agents--paused)))))))
+
 (defun su-agents--subagents (claude-rows)
-  "Rows for the subagents of CLAUDE-ROWS, running or done.
+  "Rows for the subagents of CLAUDE-ROWS, running, paused or done.
 Records of a session that is no longer the pane's are deleted.  A
 subagent has no pane; its row points at its orchestrator's, the
 :target that jumping and sending use.  Its :root is a worktree of
-its own if it has one, else its orchestrator's."
+its own if it has one, else its orchestrator's.  A subagent recorded
+as done is paused if it is waiting on background work of its own;
+see `su-agents--paused-agents'."
   (seq-keep
    (lambda (file)
      (string-match "\\`\\([0-9]+\\)-" (file-name-nondirectory file))
@@ -274,6 +312,10 @@ its own if it has one, else its orchestrator's."
                                              claude-rows))
                      (root (or (su-agents--subagent-root record orchestrator)
                                (plist-get orchestrator :root))))
+           (when (and (equal (plist-get record :state) "done")
+                      (member (plist-get record :agent)
+                              (su-agents--paused-agents (plist-get record :session))))
+             (setq record (plist-put record :state "paused")))
            (list :kind 'subagent
                  :id (concat pane-id "/" (plist-get record :agent))
                  :target pane-id
@@ -364,23 +406,34 @@ ask first."
 
 ;;; Dashboard
 
-(defun su-agents--age (time)
-  "How long ago TIME (epoch seconds) was, as 12s, 3m, 2h or 4d."
-  (let ((seconds (- (float-time) time)))
-    (cond ((< seconds 60) (format "%ds" seconds))
-          ((< seconds 3600) (format "%dm" (/ seconds 60)))
-          ((< seconds 86400) (format "%dh" (/ seconds 3600)))
-          (t (format "%dd" (/ seconds 86400))))))
+(defun su-agents--active-subagents (session)
+  "The rows of SESSION's subagents that are running or paused."
+  (seq-filter (lambda (row) (and (eq (plist-get row :kind) 'subagent)
+                                 (equal (plist-get row :target) (plist-get session :id))
+                                 (member (su-agents--state row) '("running" "paused"))))
+              su-agents--panes))
+
+(defun su-agents--shown-state (row)
+  "ROW's state as the dashboard shows it.
+A session whose turn has ended, or that waits on background work, is
+working while a subagent of its own runs or is paused.  One that is
+waiting on a prompt or asked you something is not: it still needs you."
+  (let ((state (su-agents--state row)))
+    (if (and (eq (plist-get row :kind) 'claude)
+             (member state '("done" "new" "background" nil))
+             (su-agents--active-subagents row))
+        "working"
+      state)))
 
 (defun su-agents--status-cell (row)
   "The Status column for ROW."
   (pcase (plist-get row :kind)
     ((or 'claude 'subagent)
-     (if-let* ((state (su-agents--state row)))
-         (propertize (format "%s %s" state (su-agents--age (su-agents--state-time row)))
+     (if-let* ((state (su-agents--shown-state row)))
+         (propertize state
                      'face (pcase state
                              ((or "waiting" "asks") 'error)
-                             ("working" 'warning)
+                             ((or "working" "background") 'warning)
                              ("new" 'success)
                              (_ 'shadow)))
        "-"))
@@ -453,7 +506,7 @@ origin, or outside any repository, the directory's name."
 
 (defconst su-agents--attention
   '(("Needs you" "waiting" "asks" "new" "asked")
-    ("Working" "working")
+    ("Working" "working" "background")
     ("Idle" "asked" "done" nil))
   "The session groups, in order, with the states that put a session in each.
 Sessions needing you are in the order of these states, newest first
@@ -463,12 +516,12 @@ Claude pane without a registry entry has no state and counts as idle.")
 
 (defun su-agents--group-of (row)
   "The heading in `su-agents--attention' of the group session ROW belongs in."
-  (let ((state (su-agents--state row)))
+  (let ((state (su-agents--shown-state row)))
     (if (and (equal state "asked") (su-agents--stale-p row))
         "Idle"
       (car (seq-find (lambda (group) (member state (cdr group))) su-agents--attention)))))
 
-(defconst su-agents--column-caps '((1 . 40) (2 . 24))
+(defconst su-agents--column-caps '((0 . 16) (1 . 40) (2 . 24))
   "Columns fitted to their longest cell, as (INDEX . MOST-WIDTH).")
 
 (defun su-agents--entry (row)
@@ -495,12 +548,10 @@ Claude pane without a registry entry has no state and counts as idle.")
 
 (defun su-agents--session-groups ()
   "The Claude sessions grouped by how much they need you, newest first.
-Each session's running subagents follow it, newest first."
-  (let ((sessions (seq-filter (lambda (row) (eq (plist-get row :kind) 'claude)) su-agents--panes))
-        ;; A finished subagent is history; its session's state tells what came of it
-        (subagents (seq-filter (lambda (row) (and (eq (plist-get row :kind) 'subagent)
-                                                  (equal (su-agents--state row) "running")))
-                               su-agents--panes)))
+Each session's running and paused subagents follow it, newest first;
+a finished subagent is history, and its session's state tells what
+came of it."
+  (let ((sessions (seq-filter (lambda (row) (eq (plist-get row :kind) 'claude)) su-agents--panes)))
     (seq-keep (pcase-lambda (`(,heading . ,states))
                 (when-let* ((members (seq-filter (lambda (row) (equal (su-agents--group-of row) heading))
                                                  sessions)))
@@ -509,17 +560,14 @@ Each session's running subagents follow it, newest first."
                                   (mapcar #'su-agents--entry
                                           (cons session
                                                 (su-agents--newest-first
-                                                 (seq-filter (lambda (sub)
-                                                               (equal (plist-get sub :target)
-                                                                      (plist-get session :id)))
-                                                             subagents)))))
+                                                 (su-agents--active-subagents session)))))
                                 (if (equal heading "Idle")
                                     (su-agents--newest-first members)
                                   ;; `sort' is stable: newest first within each state
                                   (sort (su-agents--newest-first members)
                                         (lambda (a b)
-                                          (< (seq-position states (su-agents--state a))
-                                             (seq-position states (su-agents--state b))))))))))
+                                          (< (seq-position states (su-agents--shown-state a))
+                                             (seq-position states (su-agents--shown-state b))))))))))
               su-agents--attention)))
 
 (defun su-agents--hidden-p (pane)
@@ -596,8 +644,8 @@ restores the buffer's point, and a window that is not selected, such
 as the dashboard while the minibuffer reads a prompt, has its own.  A
 window on a group heading, which is no row, stays on its line."
   (let ((groups (su-agents--groups)))
-    ;; `equal' ignores text properties, so only the text has to match
-    (unless (equal groups tabulated-list-groups)
+    ;; Faces count too: a row turns dim with no change to its text
+    (unless (equal-including-properties groups tabulated-list-groups)
       (let ((places (mapcar (lambda (window)
                               (save-excursion
                                 (goto-char (window-point window))
@@ -805,19 +853,21 @@ Claude session with any, this asks which one."
   "Dashboard over the Claude sessions, services and devices in tmux.
 Claude sessions come first, grouped into Needs you (waiting, asks, new,
 asked under a day), Working and Idle, newest first, each with its
-running subagents indented under it.  Sessions finished more than a
-day ago are dimmed.
+running and paused subagents indented under it.  Sessions finished
+more than a day ago are dimmed.
 Then one group per worktree for the services, devices and shells,
 which are hidden until toggled; their headings count the hidden
 services and devices.
 
 A Claude session's Status is one of:
-  waiting  a prompt or dialog is open, and the Enter of a send answers it
-  working  Claude is busy
-  asks     its turn ended asking you something, shown in Ask
-  new      its turn ended, and you have not looked since
-  asked    asks, but you have looked since
-  done     its turn ended, and you have looked since
+  waiting     a prompt or dialog is open, and the Enter of a send answers it
+  working     Claude is busy, or a subagent of its own runs or is paused
+  background  its turn ended, but a background shell, monitor or agent runs
+  asks        its turn ended asking you something, shown in Ask
+  new         its turn ended, and you have not looked since
+  asked       asks, but you have looked since
+  done        its turn ended, and you have looked since
+A subagent is running, or paused on background work of its own.
 Jumping to a pane, viewing it, sending to it, or having it on screen
 in tmux when the turn ends counts as looking.  The mode line counts
 waiting and asks as ⚑, new as ✓.

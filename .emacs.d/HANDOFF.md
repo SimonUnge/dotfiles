@@ -14,12 +14,15 @@ it is free.
 - **Dashboard**, `C-c a`, `lisp/su-agents.el`. Columns Status, Name, Repo, Ask. Claude
   sessions are grouped by how much they need you: Needs you (waiting, asks, new, then
   asked, newest first within each), Working, and Idle (newest first). An `asked` over a
-  day old drops to Idle. Running subagents are indented under their session, whatever
-  worktree they work in; finished ones are hidden, but kept in the model because review's
-  `S` uses them to find a worktree's owner. Sessions idle over a day
+  day old drops to Idle. Status is the state alone, no age. A session whose turn ended,
+  or that is `background`, shows `working` while a subagent of its own is running or
+  paused; one that is `waiting` or asked you something stays under Needs you. Running
+  and paused subagents are indented under their session, whatever worktree they work
+  in; finished ones are hidden, but kept in the model because review's `S` uses them to
+  find a worktree's owner. Sessions idle over a day
   (`su-agents-stale-after`) are dimmed. Repo is the last part of the origin URL, read
   from the git config, so the clones `cloud-3`, `cloud-4` and every worktree say `cloud`.
-  Name and Repo are fitted to their longest cell and truncated with `…` (tabulated-list
+  Status, Name and Repo are fitted to their longest cell and truncated with `…` (tabulated-list
   only truncates at the window edge). After the sessions, one group per worktree for
   cloud-scaffold services, simulated devices and shells, hidden by default and counted
   in the heading.
@@ -117,8 +120,15 @@ that is `waiting` asks first, because the Enter could answer its prompt.
 - A subagent is `done` only when `SubagentStop` fires. If an interrupted one never gets
   it, its row stays `running`. Hiding subagents of idle sessions is no fix, since
   background subagents outlive their orchestrator's turn; a time limit would be.
-- Dimming only redraws when a row's text changes. Since the Status age changes too
-  (`23h` to `1d`), that happens about when it should.
+- `SubagentStop` also fires when a subagent's turn ends waiting on its own background
+  shell or monitor, so the hook records it `done`. Emacs then reads the latest task
+  notification for that agent in the orchestrator's transcript (`grep` of the
+  `<task-id>` and `<summary>` tags, again only when the transcript grows): a summary
+  ending "is waiting on its own background work" makes it `paused`. The hook's next
+  PostToolUse from a `done` subagent marks it `running` again. The registry's `shell`
+  status, a turn that ended with background work still running, shows as `background`.
+- A paused subagent whose background work is killed and never resumes stays `paused`
+  until its session ends.
 - Old session-level records from the earlier hook (`141.json`, `4.json`, `5.json` in
   `~/.cache/su-agents/`) are left over; nothing reads them.
 
@@ -138,6 +148,12 @@ sessions in a scratch tmux session `su-test`, killed afterwards.
   server (`load-file`, then `su-agents--reread`), and the group ordering against
   synthetic session rows. In such a test, set seen times explicitly: anything that
   finished before the file was loaded counts as seen, so `asks` reads as `asked`.
+- On 2026-12-22 Simon's daemon died during a `load-file` of `su-agents.el` through the
+  emacs MCP server, with no core dump or journal entry. The same code then ran fine in a
+  batch Emacs against the live tmux and registry (first render 0.01s, re-read 0.06s), so
+  the cause is unknown. An `emacsclient` call with the daemon gone starts a new one
+  through the alternate editor, which is how a fresh daemon appeared. Prefer a batch
+  Emacs for checking new code, and reload the daemon only once that passes.
 - A review of the branch by a fresh agent found 15 issues; the important ones are fixed
   (commits `e7b28fe`, `bb9534a`), the rest are in the gaps above.
 
