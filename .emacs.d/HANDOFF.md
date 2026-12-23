@@ -56,7 +56,7 @@ seen, even though the dashboard lists `asked` under Needs you.
 | Panes, their commands, cwd, titles | `tmux list-panes -a`, async, only while the dashboard is visible |
 | Stack service names | the `tee <logs>/<svc>.log` / `tail -F` child of each pane's shell (`ps --ppid`); the pane titles `bin/stack` sets get overwritten by zsh |
 | A session's state, name, pane, session id | Claude's own registry `~/.claude/sessions/<pid>.json`: `status` busy/idle/waiting, `tmux` = `session:@win.%pane`. Only `kind: interactive`, pid alive |
-| asks / new / done | idle sessions only. `asks` = one of the last 5 lines of the last assistant message in `~/.claude/projects/*/<session>.jsonl` ends in `?` or matches `su-agents--request-regexp`. `new` = finished after you last looked (jump, view, send, or your tmux client was on that pane when the turn ended). Seen times are in memory only |
+| asks / new / done | idle sessions only. `asks` = one of the last 5 lines of the last assistant message in `~/.claude/projects/*/<session>.jsonl` ends in `?` or matches `su-agents--request-regexp`. `new` = finished after you last looked (jump, view, send, or a tmux client on that pane at a re-read while some session is unseen). Re-reads come on state changes and, through the tmux focus hooks, on every switch of window, pane or session; before those hooks, switching to a finished pane went unrecorded until the next state change. Seen times are in memory only |
 | Subagents and their worktrees | the hook `claude/su-agent-status.sh` writes `~/.cache/su-agents/<pane>-<agent>.json`: start cwd root (isolation worktrees) plus the worktree of every Edit/Write. Records whose session is not the pane's current one are deleted |
 | Subagent descriptions | `~/.claude/projects/*/<session>/subagents/agent-<id>.meta.json` |
 | "PRs" for `r` on an orchestrator | every worktree a subagent edited files in, from the subagent transcripts (`grep` then `jq`, about 0.2 to 1s). Covers work from before the hook existed |
@@ -75,8 +75,12 @@ was right both times. That is why the hook only records subagents now.
   `emacsclient`, so a busy Emacs fails the agent's tool call instead of hanging it.
 - `.tmux.conf` (in this repo): `set-clipboard on`, `extended-keys on`,
   `renumber-windows on` (window numbers in the dashboard's prompts shift; pane ids,
-  which jump and send use, do not), and
-  `bind e` = back to the pane `@su-return` that `su-tmux-jump` saved.
+  which jump and send use, do not),
+  `bind e` = back to the pane `@su-return` that `su-tmux-jump` saved, and hooks at
+  index `[42]` on `session-window-changed`, `client-session-changed` and (window-level,
+  `-gw`) `window-pane-changed` that write the time to `~/.cache/su-agents/focus`. Emacs
+  watches that directory for `change`, so the hooks must write: a `touch` of an
+  existing file is only an attribute change and goes unnoticed.
 - Backups of the config before all this and of every `settings.json` version:
   `~/backups/emacs-config-2026-12-20/`.
 
@@ -114,8 +118,10 @@ that is `waiting` asks first, because the Enter could answer its prompt.
   prompt.
 - Untracked files are not in the review diff until `git add`ed.
 - Not tested end to end: a subagent's permission prompt showing on its orchestrator's
-  row; a hidden review buffer redrawing when shown (needs redisplay); "your tmux client
-  was on that pane" counting as seen.
+  row; a hidden review buffer redrawing when shown (needs redisplay); an actual window
+  switch marking a finished pane seen. The chain from a focus write to the client's pane
+  being stamped seen was tested by hand (2026-12-23), with another session briefly set
+  unseen so the re-read would record.
 - Ideas not built: a one or two sentence description per session (first sentence of
   the last message, or a small model summary). `C-u C-c r` to review a range other than
   the merge-base.
