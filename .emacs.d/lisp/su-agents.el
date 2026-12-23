@@ -259,47 +259,68 @@ it made itself."
                                 (cons (plist-get record :start_root)
                                       (plist-get record :roots))))))
 
-(defvar su-agents--paused (make-hash-table :test 'equal)
-  "Each session's paused subagents, by session id, as (SIZE . IDS).
-SIZE is the size of the transcript they were read at, so a session is
-read again only when its transcript grows.")
+(defvar su-agents--notified (make-hash-table :test 'equal)
+  "Each session's subagent notifications, by session id, as (SIZE . TABLE).
+TABLE maps each notified agent id to paused or finished.  SIZE is the
+size of the transcript it was read at, so a session is read again only
+when its transcript grows.")
 
 (defconst su-agents--paused-summary "is waiting on its own background work"
   "How a task notification ends the summary of a subagent that has paused.")
 
-(defun su-agents--paused-agents (session-id)
-  "The ids of SESSION-ID's subagents that paused on background work of their own.
-SubagentStop fires for those as for finished ones, so the hook records
-them as done.  Claude then notifies the session with the agent's task
-id, and again with the same id when it resumes or finishes, so the
-latest notification for an id tells which it is."
+(defun su-agents--notifications (session-id)
+  "What SESSION-ID's task notifications last said of each subagent.
+A table from agent id to paused, for one waiting on background work of
+its own, or finished.  Claude notifies the session with the agent's
+task id when it pauses or finishes, and again with the same id after
+it resumes, so the latest notification for an id is the latest word.
+Foreground subagents are not notified and are not in the table."
   (when-let* ((dir (su-agents--session-dir session-id))
               (file (format "%s%s.jsonl" dir session-id))
               (size (file-attribute-size (file-attributes file))))
-    (let ((cached (gethash session-id su-agents--paused)))
+    (let ((cached (gethash session-id su-agents--notified)))
       (if (equal (car cached) size)
           (cdr cached)
         (let ((latest (make-hash-table :test 'equal))
-              task
-              paused)
+              task)
           ;; The tags in order, so each summary pairs with the task id before it
           (dolist (tag (process-lines-ignore-status
                         "grep" "-oE" "<task-id>[^<]*</task-id>|<summary>[^<]*</summary>" file))
             (if (string-match "\\`<task-id>\\(.*\\)</task-id>\\'" tag)
                 (setq task (match-string 1 tag))
               (when task
-                (puthash task (string-search su-agents--paused-summary tag) latest))))
-          (maphash (lambda (id is-paused) (when is-paused (push id paused))) latest)
-          (cdr (puthash session-id (cons size paused) su-agents--paused)))))))
+                (puthash task (if (string-search su-agents--paused-summary tag) 'paused 'finished)
+                         latest))))
+          (cdr (puthash session-id (cons size latest) su-agents--notified)))))))
+
+(defun su-agents--subagent-state (record)
+  "The state of the subagent in hook RECORD: running, paused or done.
+The hook's state stands unless the session was notified of the agent.
+SubagentStop fires when a subagent pauses on background work of its
+own as when it finishes, and hook events can arrive after it, so the
+notifications decide: finished is done, and paused is running again
+once the agent's transcript has been written since it stopped."
+  (pcase (gethash (plist-get record :agent)
+                  (or (su-agents--notifications (plist-get record :session))
+                      (make-hash-table)))
+    ('finished "done")
+    ('paused (let* ((dir (su-agents--subagents-dir (plist-get record :session)))
+                    (transcript (and dir (format "%sagent-%s.jsonl" dir (plist-get record :agent))))
+                    (written (and transcript (file-attribute-modification-time
+                                              (file-attributes transcript)))))
+               ;; The hook stamps the stop a moment after the last write
+               (if (and written (> (float-time written) (+ (plist-get record :time) 5)))
+                   "running"
+                 "paused")))
+    (_ (plist-get record :state))))
 
 (defun su-agents--subagents (claude-rows)
   "Rows for the subagents of CLAUDE-ROWS, running, paused or done.
 Records of a session that is no longer the pane's are deleted.  A
 subagent has no pane; its row points at its orchestrator's, the
 :target that jumping and sending use.  Its :root is a worktree of
-its own if it has one, else its orchestrator's.  A subagent recorded
-as done is paused if it is waiting on background work of its own;
-see `su-agents--paused-agents'."
+its own if it has one, else its orchestrator's.  Its state is
+`su-agents--subagent-state'."
   (seq-keep
    (lambda (file)
      (string-match "\\`\\([0-9]+\\)-" (file-name-nondirectory file))
@@ -312,10 +333,7 @@ see `su-agents--paused-agents'."
                                              claude-rows))
                      (root (or (su-agents--subagent-root record orchestrator)
                                (plist-get orchestrator :root))))
-           (when (and (equal (plist-get record :state) "done")
-                      (member (plist-get record :agent)
-                              (su-agents--paused-agents (plist-get record :session))))
-             (setq record (plist-put record :state "paused")))
+           (setq record (plist-put record :state (su-agents--subagent-state record)))
            (list :kind 'subagent
                  :id (concat pane-id "/" (plist-get record :agent))
                  :target pane-id

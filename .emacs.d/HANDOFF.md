@@ -122,16 +122,20 @@ that is `waiting` asks first, because the Enter could answer its prompt.
 - The layout by attention replaced grouping by worktree on 2026-12-22 (`10e6e20`), as
   a trial; reverting that commit brings the old layout back. The worktree name now only
   shows in stack group headings and in `r`'s PR prompt.
-- A subagent is `done` only when `SubagentStop` fires. If an interrupted one never gets
-  it, its row stays `running`. Hiding subagents of idle sessions is no fix, since
-  background subagents outlive their orchestrator's turn; a time limit would be.
-- `SubagentStop` also fires when a subagent's turn ends waiting on its own background
-  shell or monitor, so the hook records it `done`. Emacs then reads the latest task
-  notification for that agent in the orchestrator's transcript (`grep` of the
-  `<task-id>` and `<summary>` tags, again only when the transcript grows): a summary
-  ending "is waiting on its own background work" makes it `paused`. The hook's next
-  PostToolUse from a `done` subagent marks it `running` again. The registry's `shell`
-  status, a turn that ended with background work still running, shows as `background`.
+- A foreground subagent is `done` only when `SubagentStop` fires. If an interrupted one
+  never gets it, its row stays `running`. Hiding subagents of idle sessions is no fix,
+  since background subagents outlive their orchestrator's turn; a time limit would be.
+- A background subagent's state comes from Claude's task notifications, not the hook
+  (`su-agents--subagent-state`). `SubagentStop` fires when it pauses on background work
+  of its own as when it finishes, and hook events can arrive after it: the tool that
+  hands back its report fires `PostToolUse` after `SubagentStop`. An earlier rule that
+  revived a `done` subagent on its next tool use left a finished one `running` forever
+  for that reason, and was removed. Emacs reads the latest notification for the agent
+  in the orchestrator's transcript (`grep` of the `<task-id>` and `<summary>` tags, again
+  only when the transcript grows). "Is waiting on its own background work" is `paused`,
+  or `running` once the agent's transcript was written over 5s after the hook's stop
+  time; anything else, like "has finished", is `done`. The registry's `shell` status, a
+  turn that ended with background work still running, shows as `background`.
 - A paused subagent whose background work is killed and never resumes stays `paused`
   until its session ends.
 - Old session-level records from the earlier hook (`141.json`, `4.json`, `5.json` in
