@@ -109,7 +109,12 @@ index and name, pane index. There is nothing to remember to save; `W` saves now 
 ## Keys
 
 Dashboard: `RET` jump to the pane (`prefix e` in tmux comes back), `v` view output, `s`
-send a prompt, `r` review (on an orchestrator it asks "Review which PR:"), `k` kill,
+send a prompt, `A` send one prompt to every Claude session (not subagents; those
+`waiting` on a prompt are asked about once, as Enter may answer it; then the whole
+send is confirmed), `m` count the session at point as looked at without going to it
+(`new` to `done`, `asks` to `asked`; on a subagent, its orchestrator) and move down,
+`M` the same for every session, `r` review (on an orchestrator it asks "Review which
+PR:"), `k` kill,
 `S`/`d`/`t` show services/devices/shells, `g` refresh, `R` restore sessions after a
 reboot, `W` save the session record and tmux layout now, `?` help including the states.
 

@@ -740,6 +740,52 @@ you type, and the row at point afterwards may be another one."
               (format "Send to %s: " (su-agents--what pane)))))))
   (su-agents-send-to pane-id text))
 
+(defun su-agents-mark-at-point-seen ()
+  "Count the session at point as looked at, without going to it.
+new becomes done and asks asked, as when you jump to it or view it.
+For a subagent, its orchestrator.  Then the next line."
+  (interactive)
+  (su-agents-mark-seen (plist-get (su-agents--pane-at-point) :target))
+  (forward-line 1))
+
+(defun su-agents-mark-all-seen ()
+  "Count every Claude session as looked at."
+  (interactive)
+  (maphash (lambda (pane-id _) (puthash pane-id (float-time) su-agents--seen))
+           su-agents--sessions)
+  (su-agents--schedule-reread)
+  (message "Marked every session seen"))
+
+(defun su-agents-send-all (text)
+  "Type TEXT into every Claude session and press Enter.
+Subagents have no pane of their own and are left out.  For a session
+waiting on a prompt the Enter may answer it, so those are asked about
+once, together; then the whole send is confirmed."
+  (interactive (list (read-string "Send to every Claude session: ")))
+  (let* ((sessions (seq-filter (lambda (row) (and (eq (plist-get row :kind) 'claude)
+                                                  (plist-get row :status)))
+                               su-agents--panes))
+         (waiting (seq-filter (lambda (row) (equal (su-agents--state row) "waiting")) sessions))
+         (targets (if (and waiting
+                           (not (y-or-n-p
+                                 (format "%d waiting on a prompt (%s), and Enter may answer it.  Send to %s too? "
+                                         (length waiting)
+                                         (mapconcat #'su-agents--what waiting ", ")
+                                         (if (cdr waiting) "them" "it")))))
+                      (seq-difference sessions waiting)
+                    sessions)))
+    (unless targets
+      (user-error "No Claude session to send to"))
+    (unless (y-or-n-p (format "Send to %d session%s? " (length targets) (if (cdr targets) "s" "")))
+      (user-error "Not sent"))
+    (dolist (row targets)
+      (su-tmux-send (plist-get row :id) text)
+      (su-agents-mark-seen (plist-get row :id)))
+    (message "Sent to %d session%s%s" (length targets) (if (cdr targets) "s" "")
+             (if (= (length targets) (length sessions))
+                 ""
+               (format ", not to the %d waiting" (length waiting))))))
+
 (defun su-agents-kill ()
   "Kill the pane at point, after asking."
   (interactive)
@@ -866,6 +912,9 @@ Claude session with any, this asks which one."
   "RET" #'su-agents-jump
   "v"   #'su-agents-view
   "s"   #'su-agents-send
+  "A"   #'su-agents-send-all
+  "m"   #'su-agents-mark-at-point-seen
+  "M"   #'su-agents-mark-all-seen
   "k"   #'su-agents-kill
   "r"   #'su-agents-review
   "S"   #'su-agents-toggle-services
