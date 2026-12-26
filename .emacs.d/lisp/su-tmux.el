@@ -19,6 +19,7 @@
     :session "#{session_name}"
     :window "#{window_index}"
     :window-name "#{window_name}"
+    :pane "#{pane_index}"
     :title "#{pane_title}"
     :command "#{pane_current_command}"
     :path "#{pane_current_path}"

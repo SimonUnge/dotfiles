@@ -352,6 +352,11 @@ its own if it has one, else its orchestrator's.  Its state is
         ((plist-get pane :service) 'service)
         (t 'shell)))
 
+(defvar su-agents-reread-hook nil
+  "Functions run after each re-read of agent state, with no arguments.
+`su-agents--sessions' and `su-agents--tmux' are current when they run,
+the second as of the last tmux listing.")
+
 (defun su-agents--reread ()
   "Re-read agent state from the files, then redraw what shows it.
 Cheap: the registry and the subagent records, no tmux."
@@ -367,6 +372,7 @@ Cheap: the registry and the subagent records, no tmux."
     (setq su-agents--panes
           (append rows (su-agents--subagents
                         (seq-filter (lambda (row) (eq (plist-get row :kind) 'claude)) rows)))))
+  (run-hooks 'su-agents-reread-hook)
   (force-mode-line-update t)
   (when-let* ((buffer (get-buffer su-agents-buffer-name)))
     (with-current-buffer buffer

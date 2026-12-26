@@ -13,6 +13,14 @@
   ;; The mode-line counter works before the dashboard is first opened
   :hook (after-init . su-agents-watch-mode))
 
+;; Records the Claude sessions as they run; R in the dashboard resumes
+;; them after a reboot, W saves now
+(use-package su-agents-restore
+  :ensure nil
+  :after su-agents
+  :demand t
+  :commands (su-agents-restore su-agents-save))
+
 (use-package su-review
   :ensure nil
   :commands su-review

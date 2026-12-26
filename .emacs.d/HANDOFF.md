@@ -34,12 +34,84 @@ it is free.
   `S` sends `/address-review <file> <worktree>` to the agent that owns the work.
 - **tmux plumbing**, `lisp/su-tmux.el`. Async pane listing, jump, send (bracketed
   paste), live view (`capture-pane`), kill.
+- **Restore after a reboot**, `R` in the dashboard, `lisp/su-agents-restore.el`. See
+  the section below.
+
+## Restoring the sessions after a reboot
+
+On every re-read (`su-agents-reread-hook`), the live Claude sessions are recorded in
+`~/.local/state/su-agents/sessions.json`: session id, cwd, name, tmux session, window
+index and name, pane index. There is nothing to remember to save; `W` saves now anyway.
+
+- **An ended session is never dropped from the record**, only stamped `:ended` (and
+  pruned after 14 days). A reboot ends every session at once, and Emacs may watch them
+  end one by one before it dies itself; dropping them would leave an empty record. A
+  session Emacs never saw end, because it went down first, counts as ended when the
+  record was last written.
+- **The layout** is tmux-resurrect's save, run (`save.sh quiet`, in the background) when
+  a session appears or moves, never within 120s of one ending, so the dying panes of a
+  shutdown cannot overwrite the last good save. Resurrect restores panes at the same
+  session, window and pane index the record holds.
+- **`R`** lists the recorded sessions that do not run now. Those that ended within 5
+  minutes of the last one, as at a reboot, are ticked, if their directory still exists;
+  ones closed earlier are listed unticked. `m`/`u` tick and untick, `x` or `RET`
+  restores (the keys are listed under the list): it points resurrect's `last` link at
+  the newest save from before the ticked sessions ended, runs resurrect's `restore.sh`,
+  then types `claude --resume <id>` into each session's pane if that pane runs only a
+  shell in the session's directory, or into a new window in its tmux session (made if
+  missing) otherwise.
+- **The client's session is adopted**: if the frame's tmux session has a default
+  numeric name (a plain `tmux` makes `0`) and the sessions' tmux session is gone, it is
+  renamed to theirs before restoring. Otherwise resurrect creates the saved session
+  beside it and switches the client there, onto an empty window 1, which looks like
+  tmux running inside tmux.
+- **`@resurrect-never-overwrite on`** (in `.tmux.conf`, and set again before each
+  restore): with only one pane open, as after a reboot, resurrect would otherwise
+  "restore from scratch" by replacing that pane, the Emacs frame running the restore.
+- Not restored: the flags a session was started with (it resumes with the defaults),
+  background subagents and shells (the resumed session sees in its history that they
+  stopped), pane sizes beyond what resurrect keeps.
+- Tested end to end on a scratch tmux server (`tmux -L sutest -f /dev/null`) with a fake
+  `claude` that logs its pane, directory and arguments: layout saved, windows killed,
+  restore resumed each session in its own pane and directory, one whose window was gone
+  in a new window, the Emacs pane kept. Recording was tested against the live sessions
+  with the layout save stubbed.
+- **The first real reboot (2026-12-26) failed**, and the scratch test had missed why:
+  it ran without Simon's tmux config, with no attached client, and in a session
+  already named `eero`. After the reboot Simon started a plain `tmux` (session `0`).
+  The record was right (7 sessions stamped ended at Emacs start). But `x` was not
+  listed anywhere, and `RET` did nothing; then `W` saved the near-empty post-reboot
+  layout as resurrect's `last`; and the restore that did run created a separate `eero`
+  session and switched the client into it. Fixed with the layout chosen by time, the
+  session adoption and the key help above. Retested on a scratch server
+  (`tmux -L sureal`) with the real `~/.tmux.conf`, a client attached through `script`
+  to session `0`, `/bin/sh` panes (zsh's startup puts the real `claude` ahead of a fake
+  one in `PATH`) and a post-reboot save as `last`: one session, renamed, the client
+  kept on it, the older layout restored, each session resumed in its pane.
+- The second attempt restored all sessions, with two side effects, since fixed:
+  resurrect renames windows that exist already to their saved names (this session's
+  new window 2 became PHASE3, the name of the session saved there), so window names
+  from before the restore are put back afterwards; and a session that runs elsewhere
+  now left its saved place an empty shell, so after resuming, panes the restore made
+  at a saved Claude place (resurrect's pane command field is `claude`, set whether
+  Claude ran under a shell or as the pane) are closed if nothing was resumed there and
+  their shell runs nothing. Retested on a scratch server with the real tmux config:
+  a live session in the saved window 2, its own saved window 8; all 8 checks pass.
+- **Tested for real on 2026-12-26** with `W`, then `tmux kill-server` (as a reboot, but
+  the daemon stays), a plain `tmux` and a new frame, then `R`, `RET`, `y`: one `eero`
+  session with all 8 windows in their places and names, every Claude session resumed,
+  no empty windows left. Window 1 keeps the name the fresh `tmux` gave it (`zsh`), as
+  windows that existed before the restore keep their names.
+- Reloading `su-agents-restore.el` with `load-file` does not change
+  `su-agents-restore-mode-map`, as `defvar-keymap` keeps an existing map; bind new keys
+  in a running Emacs with `keymap-set`.
 
 ## Keys
 
 Dashboard: `RET` jump to the pane (`prefix e` in tmux comes back), `v` view output, `s`
 send a prompt, `r` review (on an orchestrator it asks "Review which PR:"), `k` kill,
-`S`/`d`/`t` show services/devices/shells, `g` refresh, `?` help including the states.
+`S`/`d`/`t` show services/devices/shells, `g` refresh, `R` restore sessions after a
+reboot, `W` save the session record and tmux layout now, `?` help including the states.
 
 Review buffer: `c` comment on the line (not `C`: Magit binds that on diff lines), `A`
 reply, `R` resolve, `S` submit, `O` open the comments file. A comment is written in a
