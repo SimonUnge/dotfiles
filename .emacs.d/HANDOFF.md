@@ -41,10 +41,10 @@ it is free.
 
 `lisp/su-agents-prs.el`, ideas taken from eero-inc/pr-radar and cut down to one
 question: which pull requests need Simon now. Its own buffer, `C-c p` (`*pull
-requests*`: Why, Repo, PR, Title, Who, Age), and one summary line at the top of the
-dashboard (through `su-agents-group-functions`) counting them by reason, where `RET`
-opens the buffer. At first the rows were in the dashboard itself; they pushed the
-sessions halfway down. In `eero-inc`, drafts left out:
+requests*`: Why, Repo, PR, Title, Who, Age), independent of the agent dashboard. At
+first the rows were in the dashboard, which pushed the sessions halfway down; then one
+summary line there; Simon decided the agent view should not show PRs at all. In
+`eero-inc`, drafts left out:
 
 - `review`: asked of you personally (`user-review-requested:@me`); `overdue` after one
   working day (weekend hours do not count) since the latest request to you.
@@ -54,11 +54,11 @@ sessions halfway down. In `eero-inc`, drafts left out:
 - `stale`: yours, drafts too, with no activity for 30 days.
 
 One `gh api graphql` query with a search per reason, in the background every 5 minutes
-and on `g` (in the dashboard now `su-agents-refresh-all`). In the buffer, `RET` copies
-the link (Emacs runs in a terminal on the dev box; clipetty sends it to the laptop's
-clipboard), `m` hides a PR until its `updatedAt` changes (in memory only; the mode line
-counts them), `U` shows the hidden again. The summary row reaches the module through
-`su-agents-row-functions`. Left out on purpose: your PRs with CI failed or changes
+and on `g` in the buffer. `RET` copies the link and shows it in the echo area, where
+iTerm2 opens it on Cmd-click (Cmd+Option-click if tmux or Emacs takes the mouse);
+Emacs runs in a terminal on the dev box and cannot open the laptop's browser itself.
+`m` hides a PR until its `updatedAt` changes (in memory only; the mode line counts
+them), `U` shows the hidden again. Left out on purpose: your PRs with CI failed or changes
 requested, threads waiting for your reply, team review requests, GitLab. First run:
 6 overdue (9 to 53 days), 2 reviews, 1 to merge, 1 mention.
 

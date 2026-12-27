@@ -1,8 +1,7 @@
-;;; su-agents-prs.el --- The pull requests that need you, in the agent dashboard -*- lexical-binding: t -*-
+;;; su-agents-prs.el --- The pull requests that need you -*- lexical-binding: t -*-
 ;;; Commentary:
 ;; A buffer, `su-agents-prs' (C-c p), with only the pull requests that
-;; need you, each with one reason, and one line at the top of the agent
-;; dashboard counting them, where RET opens the buffer:
+;; need you, each with one reason:
 ;;
 ;;   review     a review was asked of you personally; overdue after one
 ;;              working day
@@ -19,18 +18,18 @@
 ;; terminal on the dev box, far from the browser.
 ;;
 ;; One GraphQL query through `gh' runs in the background every
-;; `su-agents-prs-interval' seconds and on g, so the dashboard never
-;; waits for GitHub.
+;; `su-agents-prs-interval' seconds and on g, so the buffer never waits
+;; for GitHub.
 ;;
 ;;; Code:
 
 (require 'seq)
 (require 'subr-x)
-(require 'su-agents)
+(require 'tabulated-list)
 
 (defgroup su-agents-prs nil
-  "The pull requests that need you, in the agent dashboard."
-  :group 'su-agents)
+  "The pull requests that need you."
+  :group 'tools)
 
 (defcustom su-agents-prs-org "eero-inc"
   "The GitHub organization whose pull requests are shown."
@@ -153,13 +152,10 @@ SINCE is when it started to need you, in epoch seconds."
 (defconst su-agents-prs-buffer-name "*pull requests*")
 
 (defun su-agents-prs--redraw ()
-  "Redraw the pull requests buffer and the dashboard's summary, where they exist."
+  "Redraw the pull requests buffer, if it exists."
   (when-let* ((buffer (get-buffer su-agents-prs-buffer-name)))
     (with-current-buffer buffer
-      (su-agents-prs--print)))
-  (when-let* ((buffer (get-buffer su-agents-buffer-name)))
-    (with-current-buffer buffer
-      (su-agents--render))))
+      (su-agents-prs--print))))
 
 (defun su-agents-prs-refresh ()
   "Fetch the pull requests that need you, in the background."
@@ -228,48 +224,6 @@ Most urgent first, the oldest first within a reason."
             (if (= ra rb)
                 (< (plist-get a :since) (plist-get b :since))
               (< ra rb))))))
-
-;;; The dashboard's summary
-
-(defconst su-agents-prs--summary-id "prs:summary"
-  "The id of the dashboard's summary row.")
-
-(defun su-agents-prs--group ()
-  "The dashboard's Pull requests group: one row counting them by reason.
-Nothing when no pull request needs you and the last fetch worked."
-  (let ((shown (su-agents-prs--shown)))
-    (when (or shown su-agents-prs--error)
-      (list (cons (propertize "Pull requests" 'face 'bold)
-                  (list (list su-agents-prs--summary-id
-                              (vector (if su-agents-prs--error
-                                          (propertize "gh failed" 'face 'error)
-                                        (propertize (number-to-string (length shown)) 'face 'bold))
-                                      (if su-agents-prs--error
-                                          (truncate-string-to-width su-agents-prs--error
-                                                                    (alist-get 1 su-agents--column-caps) nil nil "…")
-                                        (mapconcat (lambda (reason)
-                                                     (propertize (format "%d %s" (seq-count (lambda (row) (equal (plist-get row :reason) reason)) shown)
-                                                                         reason)
-                                                                 'face (su-agents-prs--face reason)))
-                                                   (seq-filter (lambda (reason)
-                                                                 (seq-find (lambda (row) (equal (plist-get row :reason) reason)) shown))
-                                                               su-agents-prs--order)
-                                                   ", "))
-                                      ""
-                                      (propertize "RET or C-c p opens them" 'face 'shadow)))))))))
-
-(defun su-agents-prs--row-action (action id)
-  "Handle ACTION on the dashboard's summary row ID: RET opens the list."
-  (when (equal id su-agents-prs--summary-id)
-    (pcase action
-      ('jump (su-agents-prs)))
-    t))
-
-(defun su-agents-refresh-all ()
-  "List tmux again and fetch the pull requests."
-  (interactive)
-  (su-agents-refresh)
-  (su-agents-prs-refresh))
 
 ;;; The pull requests buffer
 
@@ -348,9 +302,6 @@ the hidden again, g fetches now.
     (su-agents-prs--print)
     (pop-to-buffer-same-window (current-buffer))))
 
-(add-hook 'su-agents-group-functions #'su-agents-prs--group)
-(add-hook 'su-agents-row-functions #'su-agents-prs--row-action)
-(keymap-set su-agents-mode-map "g" #'su-agents-refresh-all)
 (when (timerp su-agents-prs--timer)
   (cancel-timer su-agents-prs--timer))
 (setq su-agents-prs--timer (run-with-timer 0 su-agents-prs-interval #'su-agents-prs-refresh))

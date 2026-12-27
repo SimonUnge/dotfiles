@@ -646,21 +646,9 @@ stack, so stray shells do not add empty groups."
             (sort groups (pcase-lambda (`(,a . ,_) `(,b . ,_))
                            (string< (su-agents--worktree-name a) (su-agents--worktree-name b)))))))
 
-(defvar su-agents-group-functions nil
-  "Functions returning more dashboard groups, shown before the sessions.
-Each returns a list of (HEADING . ENTRIES), as `tabulated-list-groups'.")
-
-(defvar su-agents-row-functions nil
-  "Functions handling an action on a dashboard row that is not a pane.
-Each is called with ACTION, `jump' or `mark-seen', and the row's id,
-and returns non-nil if it handled them.")
-
 (defun su-agents--groups ()
-  "The dashboard groups: any from `su-agents-group-functions', the
-Claude sessions, then the stacks by worktree."
-  (append (mapcan #'funcall su-agents-group-functions)
-          (su-agents--session-groups)
-          (su-agents--stack-groups)))
+  "The dashboard groups: Claude sessions, then the stacks by worktree."
+  (append (su-agents--session-groups) (su-agents--stack-groups)))
 
 (defun su-agents--line-of (id)
   "Position of the dashboard row for pane ID, or nil."
@@ -720,17 +708,14 @@ window on a group heading, which is no row, stays on its line."
   "The row at point."
   (let ((id (or (tabulated-list-get-id) (user-error "No pane on this line"))))
     (or (su-agents--row id)
-        (if (run-hook-with-args-until-success 'su-agents-row-functions 'describe id)
-            (user-error "Not an agent: RET opens it, m hides it")
-          (user-error "Pane %s is gone; g to refresh" id)))))
+        (user-error "Pane %s is gone; g to refresh" id))))
 
 (defun su-agents-jump ()
   "Switch tmux to the pane at point.  `prefix e' in tmux comes back."
   (interactive)
-  (unless (run-hook-with-args-until-success 'su-agents-row-functions 'jump (tabulated-list-get-id))
-    (let ((target (plist-get (su-agents--pane-at-point) :target)))
-      (su-tmux-jump target)
-      (su-agents-mark-seen target))))
+  (let ((target (plist-get (su-agents--pane-at-point) :target)))
+    (su-tmux-jump target)
+    (su-agents-mark-seen target)))
 
 (defun su-agents-view ()
   "Show the output of the pane at point in an Emacs buffer."
@@ -760,8 +745,7 @@ you type, and the row at point afterwards may be another one."
 new becomes done and asks asked, as when you jump to it or view it.
 For a subagent, its orchestrator.  Then the next line."
   (interactive)
-  (unless (run-hook-with-args-until-success 'su-agents-row-functions 'mark-seen (tabulated-list-get-id))
-    (su-agents-mark-seen (plist-get (su-agents--pane-at-point) :target)))
+  (su-agents-mark-seen (plist-get (su-agents--pane-at-point) :target))
   (forward-line 1))
 
 (defun su-agents-mark-all-seen ()

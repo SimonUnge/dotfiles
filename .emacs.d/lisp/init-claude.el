@@ -22,10 +22,10 @@
   :commands (su-agents-restore su-agents-save))
 
 ;; The pull requests that need you: reviews asked of you, yours ready
-;; to merge, mentions, and yours gone stale; counted in the dashboard
+;; to merge, mentions, and yours gone stale.  Loaded at start so the
+;; list is fetched before you first open it.
 (use-package su-agents-prs
   :ensure nil
-  :after su-agents
   :demand t
   :bind ("C-c p" . su-agents-prs))
 
