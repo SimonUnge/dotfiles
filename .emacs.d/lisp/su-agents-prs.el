@@ -202,14 +202,16 @@ changed, in epoch seconds."
                (unless (process-live-p process)
                  (unwind-protect
                      (if (zerop (process-exit-status process))
-                         (setq su-agents-prs--rows
-                               (su-agents-prs--rows-from
-                                (plist-get (with-current-buffer buffer
-                                             (json-parse-string (buffer-string) :object-type 'plist
-                                                                :array-type 'list :null-object nil
-                                                                :false-object nil))
-                                           :data))
-                               su-agents-prs--error nil)
+                         (progn
+                           (setq su-agents-prs--rows
+                                 (su-agents-prs--rows-from
+                                  (plist-get (with-current-buffer buffer
+                                               (json-parse-string (buffer-string) :object-type 'plist
+                                                                  :array-type 'list :null-object nil
+                                                                  :false-object nil))
+                                             :data))
+                                 su-agents-prs--error nil)
+                           (su-agents-prs--forget-closed))
                        (setq su-agents-prs--error
                              (string-trim (with-current-buffer " *su-agents-prs-stderr*" (buffer-string)))))
                    (kill-buffer buffer)
@@ -219,6 +221,44 @@ changed, in epoch seconds."
 (defun su-agents-prs--hidden-p (row)
   "Non-nil if ROW was hidden with m and has not changed since."
   (equal (gethash (plist-get row :url) su-agents-prs--hidden) (plist-get row :updated)))
+
+(defcustom su-agents-prs-dismissed-file
+  (expand-file-name "su-agents/prs-dismissed.json" (or (getenv "XDG_STATE_HOME") "~/.local/state"))
+  "File the pull requests dismissed with d are kept in."
+  :type 'file)
+
+(defvar su-agents-prs--dismissed 'unread
+  "The urls of the pull requests dismissed with d, or `unread' before the file is.")
+
+(defun su-agents-prs--dismissed ()
+  "The dismissed urls, read from their file the first time."
+  (when (eq su-agents-prs--dismissed 'unread)
+    (setq su-agents-prs--dismissed
+          (and (file-exists-p su-agents-prs-dismissed-file)
+               (with-temp-buffer
+                 (insert-file-contents su-agents-prs-dismissed-file)
+                 (json-parse-buffer :array-type 'list)))))
+  su-agents-prs--dismissed)
+
+(defun su-agents-prs--set-dismissed (urls)
+  "Store URLS as the dismissed pull requests, in memory and in their file."
+  (setq su-agents-prs--dismissed urls)
+  (make-directory (file-name-directory su-agents-prs-dismissed-file) t)
+  (with-temp-file su-agents-prs-dismissed-file
+    (insert (json-serialize (vconcat urls)))))
+
+(defun su-agents-prs--forget-closed ()
+  "Drop from the dismissed those no fetch finds any more: closed or merged.
+One asked of you again after it left your list comes back."
+  (let ((open (seq-filter (lambda (url) (seq-find (lambda (row) (equal (plist-get row :url) url))
+                                                  su-agents-prs--rows))
+                          (su-agents-prs--dismissed))))
+    (unless (equal open (su-agents-prs--dismissed))
+      (su-agents-prs--set-dismissed open))))
+
+(defun su-agents-prs--dismissed-p (row)
+  "Non-nil if ROW was dismissed with d."
+  (member (plist-get row :url) (su-agents-prs--dismissed)))
 
 (defun su-agents-prs--age (since)
   "How long ago SINCE was, as 3h or 2d."
@@ -242,9 +282,10 @@ changed, in epoch seconds."
     (_ 'shadow)))
 
 (defun su-agents-prs--shown ()
-  "The pull requests not hidden with m.
+  "The pull requests not hidden with m nor dismissed with d.
 Most urgent first, the oldest first within a reason."
-  (sort (seq-remove #'su-agents-prs--hidden-p su-agents-prs--rows)
+  (sort (seq-remove (lambda (row) (or (su-agents-prs--hidden-p row) (su-agents-prs--dismissed-p row)))
+                    su-agents-prs--rows)
         (lambda (a b)
           (let ((ra (seq-position su-agents-prs--order (plist-get a :reason)))
                 (rb (seq-position su-agents-prs--order (plist-get b :reason))))
@@ -271,7 +312,9 @@ Most urgent first, the oldest first within a reason."
 (defun su-agents-prs--print ()
   "Fill the pull requests buffer from the last fetch: yours, then to review."
   (let ((shown (su-agents-prs--shown))
-        (hidden (seq-count #'su-agents-prs--hidden-p su-agents-prs--rows)))
+        (hidden (seq-count (lambda (row) (and (su-agents-prs--hidden-p row) (not (su-agents-prs--dismissed-p row))))
+                           su-agents-prs--rows))
+        (dismissed (seq-count #'su-agents-prs--dismissed-p su-agents-prs--rows)))
     ;; To review first: it is short and urgent, yours are many
     (setq tabulated-list-groups
           (seq-keep (pcase-lambda (`(,heading . ,mine))
@@ -281,7 +324,12 @@ Most urgent first, the oldest first within a reason."
                     '(("To review" . nil) ("Yours" . t))))
     (setq mode-line-process
           (cond (su-agents-prs--error (propertize (format " gh failed: %s" su-agents-prs--error) 'face 'error))
-                ((> hidden 0) (format " %d hidden, U shows" hidden))))
+                ((> (+ hidden dismissed) 0)
+                 (concat " "
+                         (string-join (delq nil (list (and (> hidden 0) (format "%d hidden" hidden))
+                                                      (and (> dismissed 0) (format "%d dismissed" dismissed))))
+                                      ", ")
+                         ", U shows"))))
     (tabulated-list-print t)))
 
 (defun su-agents-prs-copy ()
@@ -299,23 +347,36 @@ Most urgent first, the oldest first within a reason."
     (puthash url (plist-get row :updated) su-agents-prs--hidden)
     (su-agents-prs--redraw)))
 
+(defun su-agents-prs-dismiss ()
+  "Dismiss the pull request at point for good: done, or not yours to care about.
+Unlike m it stays hidden when the pull request changes, and across
+restarts, until it is closed or merged."
+  (interactive)
+  (let ((url (or (tabulated-list-get-id) (user-error "No pull request on this line"))))
+    (su-agents-prs--set-dismissed (cons url (remove url (su-agents-prs--dismissed))))
+    (su-agents-prs--redraw)))
+
 (defun su-agents-prs-unhide-all ()
-  "Show every pull request hidden with m again."
+  "Show every pull request hidden with m or dismissed with d again."
   (interactive)
   (clrhash su-agents-prs--hidden)
+  (when (su-agents-prs--dismissed)
+    (su-agents-prs--set-dismissed nil))
   (su-agents-prs--redraw))
 
 (defvar-keymap su-agents-prs-mode-map
   :parent tabulated-list-mode-map
   "RET" #'su-agents-prs-copy
   "m"   #'su-agents-prs-hide
+  "d"   #'su-agents-prs-dismiss
   "U"   #'su-agents-prs-unhide-all
   "g"   #'su-agents-prs-refresh)
 
 (define-derived-mode su-agents-prs-mode tabulated-list-mode "PRs"
   "The pull requests that need you: see `su-agents-prs--reason'.
-RET copies the link, m hides one until it changes on GitHub, U shows
-the hidden again, g fetches now.
+RET copies the link, m hides one until it changes on GitHub, d
+dismisses one for good (until it is closed or merged), U shows the
+hidden and dismissed again, g fetches now.
 \\{su-agents-prs-mode-map}"
   (setq tabulated-list-format [("Why" 9 nil)
                                ("Repo" 24 nil)

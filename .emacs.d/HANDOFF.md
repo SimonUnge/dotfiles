@@ -62,8 +62,11 @@ reading only the fields it needs, in the background every 5 minutes
 and on `g` in the buffer. `RET` copies the link and shows it in the echo area, where
 iTerm2 opens it on Cmd-click (Cmd+Option-click if tmux or Emacs takes the mouse);
 Emacs runs in a terminal on the dev box and cannot open the laptop's browser itself.
-`m` hides a PR until its `updatedAt` changes (in memory only; the mode line counts
-them), `U` shows the hidden again. Left out on purpose: threads waiting for your
+`m` hides a PR until its `updatedAt` changes (in memory only). `d` dismisses one for
+good, "a reviewer, but I do not care": it stays hidden when the PR changes and across
+restarts, kept in `~/.local/state/su-agents/prs-dismissed.json`, and is dropped from
+that file once no fetch finds it (closed or merged), so one asked of you again later
+comes back. The mode line counts both; `U` shows the hidden and dismissed again. Left out on purpose: threads waiting for your
 reply, team review requests, GitLab.
 
 ## Restoring the sessions after a reboot
