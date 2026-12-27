@@ -1,20 +1,20 @@
 ;;; su-agents-prs.el --- The pull requests that need you -*- lexical-binding: t -*-
 ;;; Commentary:
-;; A buffer, `su-agents-prs' (C-c p), with only the pull requests that
-;; need you, each with one reason:
+;; A buffer, `su-agents-prs' (C-c p), in two groups, each pull request
+;; with one reason.  To review, the pull requests of others that need you:
 ;;
 ;;   review     a review was asked of you personally; overdue after one
 ;;              working day
-;;   merge      one of yours is approved, its checks passed and it has
-;;              no conflicts
-;;   mentioned  someone else's mentions you
-;;   stale      one of yours, drafts too, has had no activity for
-;;              `su-agents-prs-stale-days' days: close it or push it on
+;;   mentioned  it mentions you
 ;;
-;; Everything else is left out: drafts in progress, pull requests
-;; waiting on others, team-wide review requests.  GitHub cannot tell a
-;; mention you handled from one you did not, so m on a row hides it until
-;; it changes on GitHub again.  RET copies its link: Emacs runs in a
+;; Yours, every open one, drafts too, so their number stays in sight:
+;; merge, changes, ci failed, conflicts, draft, stale (no activity for
+;; `su-agents-prs-stale-days' days: close it or push it on) or waiting;
+;; see `su-agents-prs--mine-reason'.
+;;
+;; Team-wide review requests are left out.  GitHub cannot tell a mention
+;; you handled from one you did not, so m on a row hides it until it
+;; changes on GitHub again.  RET copies its link: Emacs runs in a
 ;; terminal on the dev box, far from the browser.
 ;;
 ;; One GraphQL query through `gh' runs in the background every
@@ -60,28 +60,33 @@
 
 (defconst su-agents-prs--fields
   "number title url updatedAt createdAt isDraft mergeable reviewDecision
-   author { login } repository { name }
-   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-   timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 20) {
-     nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } } }"
-  "The fields read for each pull request.")
+   author { login } repository { name }"
+  "The fields read for every pull request.")
+
+(defconst su-agents-prs--searches-fields
+  '(("mine" 100 "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+                 latestReviews(first: 20) { nodes { state } }")
+    ("review" 50 "timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 20) {
+                    nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } } }")
+    ("mentioned" 50 ""))
+  "Each search: its name, how many it reads, and the fields it reads besides
+`su-agents-prs--fields'.  All of yours are read, up to 100.")
 
 (defun su-agents-prs--query ()
-  "One query with a search for each reason, and who you are."
-  (let ((search (lambda (name)
-                  (format "%s: search(query: $%s, type: ISSUE, first: 50) { nodes { ... on PullRequest { %s } } }"
-                          name name su-agents-prs--fields))))
-    (format "query($review: String!, $merge: String!, $mentioned: String!, $stale: String!) { viewer { login } %s }"
-            (mapconcat search '("review" "merge" "mentioned" "stale") " "))))
+  "One query with every search, and who you are."
+  (format "query(%s) { viewer { login } %s }"
+          (mapconcat (lambda (search) (format "$%s: String!" (car search))) su-agents-prs--searches-fields ", ")
+          (mapconcat (pcase-lambda (`(,name ,first ,fields))
+                       (format "%s: search(query: $%s, type: ISSUE, first: %d) { nodes { ... on PullRequest { %s %s } } }"
+                               name name first su-agents-prs--fields fields))
+                     su-agents-prs--searches-fields " ")))
 
 (defun su-agents-prs--searches ()
-  "The GitHub search for each reason, as (NAME . QUERY)."
-  (let ((base (format "is:pr is:open archived:false org:%s" su-agents-prs-org))
-        (stale (format-time-string "%F" (time-subtract nil (days-to-time su-agents-prs-stale-days)))))
-    `(("review" . ,(concat base " user-review-requested:@me"))
-      ("merge" . ,(concat base " author:@me draft:false review:approved"))
-      ("mentioned" . ,(concat base " mentions:@me -author:@me"))
-      ("stale" . ,(concat base " author:@me updated:<" stale)))))
+  "The GitHub search query for each search, as (NAME . QUERY)."
+  (let ((base (format "is:pr is:open archived:false org:%s" su-agents-prs-org)))
+    `(("mine" . ,(concat base " author:@me"))
+      ("review" . ,(concat base " user-review-requested:@me"))
+      ("mentioned" . ,(concat base " mentions:@me -author:@me")))))
 
 (defun su-agents-prs--weekday-seconds (from to)
   "Seconds between epoch times FROM and TO that fall on Monday to Friday."
@@ -108,37 +113,56 @@
                               (su-agents-prs--time (plist-get event :createdAt))))
                        (plist-get (plist-get pr :timelineItems) :nodes)))))
 
+(defun su-agents-prs--mine-reason (pr)
+  "The state of PR, one of yours, as one reason.
+The first that holds of: merge (approved, mergeable, checks passed or
+none), changes (changes requested), ci failed, conflicts, draft, stale
+\(no activity for `su-agents-prs-stale-days' days), waiting.  Approved is
+read from the latest reviews: reviewDecision is empty in repos that
+require no review."
+  (let* ((checks (plist-get (plist-get (plist-get (car (plist-get (plist-get pr :commits) :nodes)) :commit)
+                                       :statusCheckRollup)
+                            :state))
+         (reviews (mapcar (lambda (review) (plist-get review :state))
+                          (plist-get (plist-get pr :latestReviews) :nodes)))
+         (changes (or (equal (plist-get pr :reviewDecision) "CHANGES_REQUESTED")
+                      (member "CHANGES_REQUESTED" reviews)))
+         (idle (- (float-time) (su-agents-prs--time (plist-get pr :updatedAt)))))
+    (cond ((plist-get pr :isDraft)
+           (if (> idle (* su-agents-prs-stale-days 86400)) "stale" "draft"))
+          (changes "changes")
+          ((member checks '("FAILURE" "ERROR")) "ci failed")
+          ((equal (plist-get pr :mergeable) "CONFLICTING") "conflicts")
+          ((and (member "APPROVED" reviews)
+                (equal (plist-get pr :mergeable) "MERGEABLE")
+                (member checks '(nil "SUCCESS")))
+           "merge")
+          ((> idle (* su-agents-prs-stale-days 86400)) "stale")
+          (t "waiting"))))
+
 (defun su-agents-prs--reason (name pr me)
-  "PR's reason to be shown, from search NAME, as (REASON . SINCE), or nil.
-SINCE is when it started to need you, in epoch seconds."
+  "PR's reason to be shown, from search NAME, as (REASON . SINCE).
+SINCE is when it started to need you, or for yours when it last
+changed, in epoch seconds."
   (pcase name
+    ("mine" (cons (su-agents-prs--mine-reason pr) (su-agents-prs--time (plist-get pr :updatedAt))))
     ("review"
      (let ((since (or (su-agents-prs--requested-at pr me)
                       (su-agents-prs--time (plist-get pr :createdAt)))))
        (cons (if (> (su-agents-prs--weekday-seconds since (float-time)) 86400) "overdue" "review")
              since)))
-    ("merge"
-     (let ((checks (plist-get (plist-get (plist-get (car (plist-get (plist-get pr :commits) :nodes)) :commit)
-                                         :statusCheckRollup)
-                              :state)))
-       ;; The search found it approved.  reviewDecision is empty in repos
-       ;; that require no review, so only a later change request rules it out.
-       (and (not (equal (plist-get pr :reviewDecision) "CHANGES_REQUESTED"))
-            (equal (plist-get pr :mergeable) "MERGEABLE")
-            (member checks '(nil "SUCCESS"))
-            (cons "merge" (su-agents-prs--time (plist-get pr :updatedAt))))))
-    ("mentioned" (cons "mentioned" (su-agents-prs--time (plist-get pr :updatedAt))))
-    ("stale" (cons "stale" (su-agents-prs--time (plist-get pr :updatedAt))))))
+    ("mentioned" (cons "mentioned" (su-agents-prs--time (plist-get pr :updatedAt))))))
 
 (defun su-agents-prs--rows-from (data)
   "The rows from the query's DATA: one per pull request, its first reason."
   (let ((me (plist-get (plist-get data :viewer) :login))
         rows)
-    (dolist (name '("review" "merge" "mentioned" "stale"))
+    (dolist (name (mapcar #'car su-agents-prs--searches-fields))
       (dolist (pr (plist-get (plist-get data (intern (concat ":" name))) :nodes))
         (unless (seq-find (lambda (row) (equal (plist-get row :url) (plist-get pr :url))) rows)
           (when-let* ((reason (su-agents-prs--reason name pr me)))
             (push (list :url (plist-get pr :url)
+                        :mine (equal name "mine")
                         :reason (car reason)
                         :since (cdr reason)
                         :number (plist-get pr :number)
@@ -203,15 +227,18 @@ SINCE is when it started to need you, in epoch seconds."
         (format "%dh" (/ seconds 3600))
       (format "%dd" (/ seconds 86400)))))
 
-(defconst su-agents-prs--order '("overdue" "review" "merge" "mentioned" "stale")
-  "The reasons, most urgent first.")
+(defconst su-agents-prs--order
+  '("overdue" "review" "mentioned"
+    "merge" "changes" "ci failed" "conflicts" "stale" "waiting" "draft")
+  "The reasons, most urgent first: those of others, then yours.")
 
 (defun su-agents-prs--face (reason)
   "The face REASON is shown in."
   (pcase reason
-    ((or "overdue" "review") 'error)
+    ((or "overdue" "review" "changes" "ci failed") 'error)
     ("merge" 'success)
-    ("mentioned" 'warning)
+    ((or "mentioned" "conflicts" "stale") 'warning)
+    ("waiting" 'default)
     (_ 'shadow)))
 
 (defun su-agents-prs--shown ()
@@ -227,24 +254,31 @@ Most urgent first, the oldest first within a reason."
 
 ;;; The pull requests buffer
 
+(defun su-agents-prs--entry (row)
+  "ROW as an entry of the pull requests buffer."
+  (let ((reason (plist-get row :reason)))
+    (list (plist-get row :url)
+          (vector (propertize reason 'face (su-agents-prs--face reason))
+                  (plist-get row :repo)
+                  (format "#%s" (plist-get row :number))
+                  ;; `tabulated-list-print' truncates a cell only at the window edge
+                  (truncate-string-to-width (plist-get row :title) 70 nil nil "…")
+                  (if (plist-get row :mine)
+                      ""
+                    (truncate-string-to-width (concat "@" (plist-get row :author)) 20 nil nil "…"))
+                  (su-agents-prs--age (plist-get row :since))))))
+
 (defun su-agents-prs--print ()
-  "Fill the pull requests buffer from the last fetch."
+  "Fill the pull requests buffer from the last fetch: yours, then to review."
   (let ((shown (su-agents-prs--shown))
         (hidden (seq-count #'su-agents-prs--hidden-p su-agents-prs--rows)))
-    (setq tabulated-list-entries
-          (mapcar (lambda (row)
-                    (let ((reason (plist-get row :reason)))
-                      (list (plist-get row :url)
-                            (vector (propertize reason 'face (su-agents-prs--face reason))
-                                    (plist-get row :repo)
-                                    (format "#%s" (plist-get row :number))
-                                    ;; `tabulated-list-print' truncates a cell only at the window edge
-                                    (truncate-string-to-width (plist-get row :title) 70 nil nil "…")
-                                    (truncate-string-to-width
-                                     (if (member reason '("merge" "stale")) "you" (concat "@" (plist-get row :author)))
-                                     20 nil nil "…")
-                                    (su-agents-prs--age (plist-get row :since))))))
-                  shown))
+    ;; To review first: it is short and urgent, yours are many
+    (setq tabulated-list-groups
+          (seq-keep (pcase-lambda (`(,heading . ,mine))
+                      (when-let* ((rows (seq-filter (lambda (row) (eq (plist-get row :mine) mine)) shown)))
+                        (cons (concat (propertize heading 'face 'bold) (format " (%d)" (length rows)))
+                              (mapcar #'su-agents-prs--entry rows))))
+                    '(("To review" . nil) ("Yours" . t))))
     (setq mode-line-process
           (cond (su-agents-prs--error (propertize (format " gh failed: %s" su-agents-prs--error) 'face 'error))
                 ((> hidden 0) (format " %d hidden, U shows" hidden))))

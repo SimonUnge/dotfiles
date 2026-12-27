@@ -44,23 +44,27 @@ question: which pull requests need Simon now. Its own buffer, `C-c p` (`*pull
 requests*`: Why, Repo, PR, Title, Who, Age), independent of the agent dashboard. At
 first the rows were in the dashboard, which pushed the sessions halfway down; then one
 summary line there; Simon decided the agent view should not show PRs at all. In
-`eero-inc`, drafts left out:
+`eero-inc`, two groups with counts in their headings:
 
-- `review`: asked of you personally (`user-review-requested:@me`); `overdue` after one
-  working day (weekend hours do not count) since the latest request to you.
-- `merge`: yours, found by `review:approved`, mergeable, checks passed or none. Not
-  `reviewDecision`: it is empty in repos that require no review (smithy-apis).
-- `mentioned`: someone else's that mentions you.
-- `stale`: yours, drafts too, with no activity for 30 days.
+- **To review** (first, as it is short and urgent): `review`, asked of you personally
+  (`user-review-requested:@me`), `overdue` after one working day (weekend hours do not
+  count) since the latest request to you; `mentioned`, someone else's that mentions you.
+- **Yours**: every open one, drafts too (up to 100), so their number stays in sight;
+  Simon wants to avoid owning 40+. One reason each, the first that holds: `draft` (or
+  `stale` if idle 30 days), `changes`, `ci failed`, `conflicts`, `merge` (approved,
+  mergeable, checks passed or none), `stale`, `waiting`. Approved is read from
+  `latestReviews`, not `reviewDecision`, which is empty in repos that require no review
+  (smithy-apis#787). On 2026-12-27: 27 open, 15 waiting, 6 drafts, 4 ci failed, 1
+  conflicts, 1 merge.
 
-One `gh api graphql` query with a search per reason, in the background every 5 minutes
+One `gh api graphql` query with three searches (`mine`, `review`, `mentioned`), each
+reading only the fields it needs, in the background every 5 minutes
 and on `g` in the buffer. `RET` copies the link and shows it in the echo area, where
 iTerm2 opens it on Cmd-click (Cmd+Option-click if tmux or Emacs takes the mouse);
 Emacs runs in a terminal on the dev box and cannot open the laptop's browser itself.
 `m` hides a PR until its `updatedAt` changes (in memory only; the mode line counts
-them), `U` shows the hidden again. Left out on purpose: your PRs with CI failed or changes
-requested, threads waiting for your reply, team review requests, GitLab. First run:
-6 overdue (9 to 53 days), 2 reviews, 1 to merge, 1 mention.
+them), `U` shows the hidden again. Left out on purpose: threads waiting for your
+reply, team review requests, GitLab.
 
 ## Restoring the sessions after a reboot
 
