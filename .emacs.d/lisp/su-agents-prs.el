@@ -1,7 +1,8 @@
 ;;; su-agents-prs.el --- The pull requests that need you, in the agent dashboard -*- lexical-binding: t -*-
 ;;; Commentary:
-;; A "Pull requests" group at the top of the dashboard, with only the
-;; pull requests that need you, each with one reason:
+;; A buffer, `su-agents-prs' (C-c p), with only the pull requests that
+;; need you, each with one reason, and one line at the top of the agent
+;; dashboard counting them, where RET opens the buffer:
 ;;
 ;;   review     a review was asked of you personally; overdue after one
 ;;              working day
@@ -149,8 +150,13 @@ SINCE is when it started to need you, in epoch seconds."
                   rows)))))
     (nreverse rows)))
 
+(defconst su-agents-prs-buffer-name "*pull requests*")
+
 (defun su-agents-prs--redraw ()
-  "Redraw the dashboard if it exists."
+  "Redraw the pull requests buffer and the dashboard's summary, where they exist."
+  (when-let* ((buffer (get-buffer su-agents-prs-buffer-name)))
+    (with-current-buffer buffer
+      (su-agents-prs--print)))
   (when-let* ((buffer (get-buffer su-agents-buffer-name)))
     (with-current-buffer buffer
       (su-agents--render))))
@@ -204,60 +210,143 @@ SINCE is when it started to need you, in epoch seconds."
 (defconst su-agents-prs--order '("overdue" "review" "merge" "mentioned" "stale")
   "The reasons, most urgent first.")
 
-(defun su-agents-prs--entry (row)
-  "ROW as a dashboard entry."
-  (let ((reason (plist-get row :reason)))
-    (list (concat "pr:" (plist-get row :url))
-          (vector (propertize reason 'face (pcase reason
-                                             ((or "overdue" "review") 'error)
-                                             ("merge" 'success)
-                                             ("mentioned" 'warning)
-                                             (_ 'shadow)))
-                  (truncate-string-to-width (format "#%s %s" (plist-get row :number) (plist-get row :title))
-                                            (alist-get 1 su-agents--column-caps) nil nil "…")
-                  (truncate-string-to-width (plist-get row :repo) (alist-get 2 su-agents--column-caps) nil nil "…")
-                  (if (member reason '("merge" "stale"))
-                      (su-agents-prs--age (plist-get row :since))
-                    (format "@%s %s" (plist-get row :author) (su-agents-prs--age (plist-get row :since))))))))
+(defun su-agents-prs--face (reason)
+  "The face REASON is shown in."
+  (pcase reason
+    ((or "overdue" "review") 'error)
+    ("merge" 'success)
+    ("mentioned" 'warning)
+    (_ 'shadow)))
+
+(defun su-agents-prs--shown ()
+  "The pull requests not hidden with m.
+Most urgent first, the oldest first within a reason."
+  (sort (seq-remove #'su-agents-prs--hidden-p su-agents-prs--rows)
+        (lambda (a b)
+          (let ((ra (seq-position su-agents-prs--order (plist-get a :reason)))
+                (rb (seq-position su-agents-prs--order (plist-get b :reason))))
+            (if (= ra rb)
+                (< (plist-get a :since) (plist-get b :since))
+              (< ra rb))))))
+
+;;; The dashboard's summary
+
+(defconst su-agents-prs--summary-id "prs:summary"
+  "The id of the dashboard's summary row.")
 
 (defun su-agents-prs--group ()
-  "The Pull requests group, or nothing when no pull request needs you."
-  (let* ((shown (seq-remove #'su-agents-prs--hidden-p su-agents-prs--rows))
-         (hidden (- (length su-agents-prs--rows) (length shown)))
-         (heading (concat (propertize "Pull requests" 'face 'bold)
-                          (cond (su-agents-prs--error
-                                 (propertize (format "  (gh failed: %s)"
-                                                     (truncate-string-to-width su-agents-prs--error 60 nil nil "…"))
-                                             'face 'error))
-                                ((> hidden 0)
-                                 (propertize (format "  (%d hidden with m)" hidden) 'face 'shadow))))))
+  "The dashboard's Pull requests group: one row counting them by reason.
+Nothing when no pull request needs you and the last fetch worked."
+  (let ((shown (su-agents-prs--shown)))
     (when (or shown su-agents-prs--error)
-      (list (cons heading
-                  (mapcar #'su-agents-prs--entry
-                          (sort shown (lambda (a b)
-                                        (let ((ra (seq-position su-agents-prs--order (plist-get a :reason)))
-                                              (rb (seq-position su-agents-prs--order (plist-get b :reason))))
-                                          (if (= ra rb)
-                                              (< (plist-get a :since) (plist-get b :since))
-                                            (< ra rb)))))))))))
+      (list (cons (propertize "Pull requests" 'face 'bold)
+                  (list (list su-agents-prs--summary-id
+                              (vector (if su-agents-prs--error
+                                          (propertize "gh failed" 'face 'error)
+                                        (propertize (number-to-string (length shown)) 'face 'bold))
+                                      (if su-agents-prs--error
+                                          (truncate-string-to-width su-agents-prs--error
+                                                                    (alist-get 1 su-agents--column-caps) nil nil "…")
+                                        (mapconcat (lambda (reason)
+                                                     (propertize (format "%d %s" (seq-count (lambda (row) (equal (plist-get row :reason) reason)) shown)
+                                                                         reason)
+                                                                 'face (su-agents-prs--face reason)))
+                                                   (seq-filter (lambda (reason)
+                                                                 (seq-find (lambda (row) (equal (plist-get row :reason) reason)) shown))
+                                                               su-agents-prs--order)
+                                                   ", "))
+                                      ""
+                                      (propertize "RET or C-c p opens them" 'face 'shadow)))))))))
 
 (defun su-agents-prs--row-action (action id)
-  "Handle ACTION on the dashboard row ID if it is a pull request."
-  (when (and id (string-prefix-p "pr:" id))
-    (let* ((url (string-remove-prefix "pr:" id))
-           (row (seq-find (lambda (row) (equal (plist-get row :url) url)) su-agents-prs--rows)))
-      (pcase action
-        ('jump (kill-new url) (message "Copied %s" url))
-        ('mark-seen (when row
-                      (puthash url (plist-get row :updated) su-agents-prs--hidden)
-                      (su-agents-prs--redraw))))
-      t)))
+  "Handle ACTION on the dashboard's summary row ID: RET opens the list."
+  (when (equal id su-agents-prs--summary-id)
+    (pcase action
+      ('jump (su-agents-prs)))
+    t))
 
 (defun su-agents-refresh-all ()
   "List tmux again and fetch the pull requests."
   (interactive)
   (su-agents-refresh)
   (su-agents-prs-refresh))
+
+;;; The pull requests buffer
+
+(defun su-agents-prs--print ()
+  "Fill the pull requests buffer from the last fetch."
+  (let ((shown (su-agents-prs--shown))
+        (hidden (seq-count #'su-agents-prs--hidden-p su-agents-prs--rows)))
+    (setq tabulated-list-entries
+          (mapcar (lambda (row)
+                    (let ((reason (plist-get row :reason)))
+                      (list (plist-get row :url)
+                            (vector (propertize reason 'face (su-agents-prs--face reason))
+                                    (plist-get row :repo)
+                                    (format "#%s" (plist-get row :number))
+                                    ;; `tabulated-list-print' truncates a cell only at the window edge
+                                    (truncate-string-to-width (plist-get row :title) 70 nil nil "…")
+                                    (truncate-string-to-width
+                                     (if (member reason '("merge" "stale")) "you" (concat "@" (plist-get row :author)))
+                                     20 nil nil "…")
+                                    (su-agents-prs--age (plist-get row :since))))))
+                  shown))
+    (setq mode-line-process
+          (cond (su-agents-prs--error (propertize (format " gh failed: %s" su-agents-prs--error) 'face 'error))
+                ((> hidden 0) (format " %d hidden, U shows" hidden))))
+    (tabulated-list-print t)))
+
+(defun su-agents-prs-copy ()
+  "Copy the link of the pull request at point."
+  (interactive)
+  (let ((url (or (tabulated-list-get-id) (user-error "No pull request on this line"))))
+    (kill-new url)
+    (message "Copied %s" url)))
+
+(defun su-agents-prs-hide ()
+  "Hide the pull request at point until it changes on GitHub."
+  (interactive)
+  (let* ((url (or (tabulated-list-get-id) (user-error "No pull request on this line")))
+         (row (seq-find (lambda (row) (equal (plist-get row :url) url)) su-agents-prs--rows)))
+    (puthash url (plist-get row :updated) su-agents-prs--hidden)
+    (su-agents-prs--redraw)))
+
+(defun su-agents-prs-unhide-all ()
+  "Show every pull request hidden with m again."
+  (interactive)
+  (clrhash su-agents-prs--hidden)
+  (su-agents-prs--redraw))
+
+(defvar-keymap su-agents-prs-mode-map
+  :parent tabulated-list-mode-map
+  "RET" #'su-agents-prs-copy
+  "m"   #'su-agents-prs-hide
+  "U"   #'su-agents-prs-unhide-all
+  "g"   #'su-agents-prs-refresh)
+
+(define-derived-mode su-agents-prs-mode tabulated-list-mode "PRs"
+  "The pull requests that need you: see `su-agents-prs--reason'.
+RET copies the link, m hides one until it changes on GitHub, U shows
+the hidden again, g fetches now.
+\\{su-agents-prs-mode-map}"
+  (setq tabulated-list-format [("Why" 9 nil)
+                               ("Repo" 24 nil)
+                               ("PR" 7 nil)
+                               ("Title" 70 nil)
+                               ("Who" 20 nil)
+                               ("Age" 0 nil)])
+  (setq tabulated-list-padding 1)
+  (tabulated-list-init-header))
+
+;;;###autoload
+(defun su-agents-prs ()
+  "Show the pull requests that need you."
+  (interactive)
+  (with-current-buffer (get-buffer-create su-agents-prs-buffer-name)
+    (unless (derived-mode-p 'su-agents-prs-mode)
+      (su-agents-prs-mode))
+    (su-agents-prs--print)
+    (pop-to-buffer-same-window (current-buffer))))
 
 (add-hook 'su-agents-group-functions #'su-agents-prs--group)
 (add-hook 'su-agents-row-functions #'su-agents-prs--row-action)
