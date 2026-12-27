@@ -37,6 +37,27 @@ it is free.
 - **Restore after a reboot**, `R` in the dashboard, `lisp/su-agents-restore.el`. See
   the section below.
 
+## Pull requests that need you (a trial, commit of its own)
+
+`lisp/su-agents-prs.el`, ideas taken from eero-inc/pr-radar and cut down to one
+question: which pull requests need Simon now. A "Pull requests" group at the top of
+the dashboard (through `su-agents-group-functions`), in `eero-inc`, drafts left out:
+
+- `review`: asked of you personally (`user-review-requested:@me`); `overdue` after one
+  working day (weekend hours do not count) since the latest request to you.
+- `merge`: yours, found by `review:approved`, mergeable, checks passed or none. Not
+  `reviewDecision`: it is empty in repos that require no review (smithy-apis).
+- `mentioned`: someone else's that mentions you.
+- `stale`: yours, drafts too, with no activity for 30 days.
+
+One `gh api graphql` query with a search per reason, in the background every 5 minutes
+and on `g` (now `su-agents-refresh-all`). `RET` copies the link (Emacs runs in a
+terminal on the dev box; clipetty sends it to the laptop's clipboard); `m` hides a PR
+until its `updatedAt` changes (in memory only). Non-pane rows reach the module through
+`su-agents-row-functions`. Left out on purpose: your PRs with CI failed or changes
+requested, threads waiting for your reply, team review requests, GitLab. First run:
+6 overdue (9 to 53 days), 2 reviews, 1 to merge, 1 mention.
+
 ## Restoring the sessions after a reboot
 
 On every re-read (`su-agents-reread-hook`), the live Claude sessions are recorded in

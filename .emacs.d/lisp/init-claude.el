@@ -21,6 +21,13 @@
   :demand t
   :commands (su-agents-restore su-agents-save))
 
+;; A Pull requests group at the top of the dashboard: reviews asked of
+;; you, yours ready to merge, mentions, and yours gone stale
+(use-package su-agents-prs
+  :ensure nil
+  :after su-agents
+  :demand t)
+
 (use-package su-review
   :ensure nil
   :commands su-review
