@@ -66,7 +66,9 @@ Emacs runs in a terminal on the dev box and cannot open the laptop's browser its
 good, "a reviewer, but I do not care": it stays hidden when the PR changes and across
 restarts, kept in `~/.local/state/su-agents/prs-dismissed.json`, and is dropped from
 that file once no fetch finds it (closed or merged), so one asked of you again later
-comes back. The mode line counts both; `U` shows the hidden and dismissed again. Left out on purpose: threads waiting for your
+comes back. The mode line counts both. `D` lists them too, dimmed and marked
+`hidden` or `dismissed` (headings still count only the others), and `m` or `d` on one
+brings it back; `U` brings them all back. Left out on purpose: threads waiting for your
 reply, team review requests, GitLab.
 
 ## Restoring the sessions after a reboot
