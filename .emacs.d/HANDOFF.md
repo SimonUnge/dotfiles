@@ -68,7 +68,19 @@ restarts, kept in `~/.local/state/su-agents/prs-dismissed.json`, and is dropped 
 that file once no fetch finds it (closed or merged), so one asked of you again later
 comes back. The mode line counts both. `D` lists them too, dimmed and marked
 `hidden` or `dismissed` (headings still count only the others), and `m` or `d` on one
-brings it back; `U` brings them all back. Left out on purpose: threads waiting for your
+brings it back; `U` brings them all back.
+
+`c` on a PR starts a new interactive Claude session running `/code-review <n>` (`C-u
+c` asks for low, medium, high or xhigh; max is left out, as the skill keeps it for an
+explicit ask). It runs in a new tmux window `review-<n>`, in the tmux session the frame
+shows, so the agent dashboard lists it. It works in a worktree of its own,
+`~/git/reviews/<repo>-<n>`, detached at the PR head, fetched from your `~/git/<repo>`
+clone as `refs/su-reviews/<n>`, a ref no branch uses: whether `/code-review` checks out
+the branch is unknown (its text is inside the binary), and in the main clone that
+could switch the branch under an agent working there. A second `c` moves the same
+worktree to the new head. The window runs the fetch, the checkout and Claude, so Emacs
+never waits. Nothing is posted to GitHub. Review worktrees stay until removed with
+`git -C ~/git/<repo> worktree remove ~/git/reviews/<repo>-<n>`. Left out on purpose: threads waiting for your
 reply, team review requests, GitLab.
 
 ## Restoring the sessions after a reboot

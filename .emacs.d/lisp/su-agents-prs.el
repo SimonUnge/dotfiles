@@ -380,6 +380,83 @@ listed with D, bring it back."
                                     (cons url (su-agents-prs--dismissed))))
     (su-agents-prs--redraw)))
 
+(defcustom su-agents-prs-clones-dir (expand-file-name "~/git")
+  "Directory with a clone of each repository, named after it."
+  :type 'directory)
+
+(defconst su-agents-prs--review-levels '("low" "medium" "high" "xhigh")
+  "The levels C-u c offers.  max is left out: /code-review keeps it for
+when you ask for it in so many words.")
+
+(defun su-agents-prs--clone (repo)
+  "Your clone of REPO in `su-agents-prs-org', or an error if there is none."
+  (let ((dir (expand-file-name repo su-agents-prs-clones-dir)))
+    (unless (and (file-directory-p (expand-file-name ".git" dir))
+                 (string-match-p (format "[:/]%s/%s\\(?:\\.git\\)?\\'"
+                                         (regexp-quote su-agents-prs-org) (regexp-quote repo))
+                                 (string-trim (shell-command-to-string
+                                               (format "git -C %s remote get-url origin"
+                                                       (shell-quote-argument dir))))))
+      (user-error "No clone of %s/%s in %s" su-agents-prs-org repo dir))
+    dir))
+
+(defun su-agents-prs--tmux (&rest args)
+  "Run tmux with ARGS and return its trimmed output, or signal its error."
+  (with-temp-buffer
+    (unless (zerop (apply #'call-process "tmux" nil t nil args))
+      (error "tmux %s: %s" (car args) (string-trim (buffer-string))))
+    (string-trim (buffer-string))))
+
+(defcustom su-agents-prs-reviews-dir (expand-file-name "~/git/reviews")
+  "Directory the review worktrees are made in, one per pull request."
+  :type 'directory)
+
+(defun su-agents-prs--review-command (clone worktree number level)
+  "The shell command a review window runs.
+It fetches pull request NUMBER's head into CLONE as refs/su-reviews/NUMBER,
+which no branch uses, then checks it out detached in WORKTREE, made the
+first time and moved to the new head after, and runs Claude there with
+/code-review, at LEVEL if non-nil.  In its own worktree the review
+cannot switch the branch of an agent working in CLONE."
+  (let ((ref (concat "refs/su-reviews/" number))
+        (q #'shell-quote-argument))
+    (format "cd %s && git fetch origin %s && { if [ -d %s ]; then git -C %s checkout --detach %s; else git worktree add --detach %s %s; fi; } && cd %s && claude %s"
+            (funcall q clone)
+            (funcall q (format "+refs/pull/%s/head:%s" number ref))
+            (funcall q worktree) (funcall q worktree) (funcall q ref)
+            (funcall q worktree) (funcall q ref)
+            (funcall q worktree)
+            (funcall q (string-join (delq nil (list "/code-review" level number)) " ")))))
+
+(defun su-agents-prs-code-review (level)
+  "Start a new Claude session running /code-review on the pull request at point.
+It runs in a new tmux window in the tmux session this frame shows, so
+the agent dashboard lists it, in a worktree of its own at the pull
+request's head: see `su-agents-prs--review-command'.  The window does
+the fetch and checkout, so Emacs does not wait for them.  With a prefix
+argument, ask for the review LEVEL first; without, /code-review uses the
+level you used last.  Nothing is posted to GitHub."
+  (interactive (list (and current-prefix-arg
+                          (completing-read "Review level: " su-agents-prs--review-levels nil t))))
+  (let* ((url (or (tabulated-list-get-id) (user-error "No pull request on this line")))
+         (row (seq-find (lambda (row) (equal (plist-get row :url) url)) su-agents-prs--rows))
+         (clone (su-agents-prs--clone (plist-get row :repo)))
+         (number (number-to-string (plist-get row :number)))
+         (worktree (expand-file-name (format "%s-%s" (plist-get row :repo) number) su-agents-prs-reviews-dir))
+         (tty (terminal-name (frame-terminal)))
+         (session (and tty (string-prefix-p "/dev/" tty)
+                       (ignore-errors (su-agents-prs--tmux "display-message" "-p" "-c" tty "#{session_name}"))))
+         (pane (apply #'su-agents-prs--tmux
+                      (append (list "new-window" "-d" "-P" "-F" "#{pane_id}")
+                              (and session (list "-t" (concat "=" session ":")))
+                              (list "-n" (concat "review-" number) "-c" clone)))))
+    (make-directory su-agents-prs-reviews-dir t)
+    ;; Typed into the window's shell, so the window stays when Claude exits
+    (su-agents-prs--tmux "send-keys" "-t" pane "-l" (su-agents-prs--review-command clone worktree number level))
+    (su-agents-prs--tmux "send-keys" "-t" pane "Enter")
+    (message "Reviewing %s#%s in tmux window review-%s, worktree %s; C-c a lists it"
+             (plist-get row :repo) number number (abbreviate-file-name worktree))))
+
 (defun su-agents-prs-toggle-hidden ()
   "List the hidden and dismissed pull requests too, dimmed, or stop listing them.
 On one of them, m or d brings it back."
@@ -404,6 +481,7 @@ On one of them, m or d brings it back."
   "m"   #'su-agents-prs-hide
   "d"   #'su-agents-prs-dismiss
   "D"   #'su-agents-prs-toggle-hidden
+  "c"   #'su-agents-prs-code-review
   "U"   #'su-agents-prs-unhide-all
   "g"   #'su-agents-prs-refresh)
 
@@ -412,7 +490,8 @@ On one of them, m or d brings it back."
 RET copies the link, m hides one until it changes on GitHub, d
 dismisses one for good (until it is closed or merged), D lists the
 hidden and dismissed too, dimmed, where m or d on one brings it back,
-U brings them all back, g fetches now.
+U brings them all back, c starts a Claude /code-review of one in a
+new tmux window (C-u c asks for the level), g fetches now.
 \\{su-agents-prs-mode-map}"
   (setq tabulated-list-format [("Why" 9 nil)
                                ("Repo" 24 nil)
