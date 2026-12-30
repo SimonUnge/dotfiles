@@ -71,8 +71,8 @@ comes back. The mode line counts both. `D` lists them too, dimmed and marked
 brings it back; `U` brings them all back.
 
 `c` on a PR starts a new interactive Claude session running `/code-review <PR URL>` (`C-u
-c` asks for low, medium, high or xhigh; max is left out, as the skill keeps it for an
-explicit ask). It runs in a new tmux window `review-<n>`, in the tmux session the frame
+c` asks for low, medium, high, xhigh or max; the skill keeps max for an explicit ask,
+which picking it is). It runs in a new tmux window `review-<n>`, in the tmux session the frame
 shows, so the agent dashboard lists it. It works in a worktree of its own,
 `~/git/reviews/<repo>-<n>`, detached at the PR head, fetched from your `~/git/<repo>`
 clone as `refs/su-reviews/<n>`, a ref no branch uses: whether `/code-review` checks out

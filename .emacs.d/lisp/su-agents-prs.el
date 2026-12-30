@@ -384,9 +384,10 @@ listed with D, bring it back."
   "Directory with a clone of each repository, named after it."
   :type 'directory)
 
-(defconst su-agents-prs--review-levels '("low" "medium" "high" "xhigh")
-  "The levels C-u c offers.  max is left out: /code-review keeps it for
-when you ask for it in so many words.")
+(defconst su-agents-prs--review-levels '("low" "medium" "high" "xhigh" "max")
+  "The levels C-u c offers.  /code-review keeps max for when you ask for
+it yourself, as picking it here is; it is the costliest level and starts
+many reviewer subagents.")
 
 (defun su-agents-prs--clone (repo)
   "Your clone of REPO in `su-agents-prs-org', or an error if there is none."
