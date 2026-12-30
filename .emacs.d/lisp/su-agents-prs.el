@@ -17,6 +17,10 @@
 ;; changes on GitHub again.  RET copies its link: Emacs runs in a
 ;; terminal on the dev box, far from the browser.
 ;;
+;; c reviews one with a headless Claude /code-review that may only read;
+;; its findings become su-review comments on the diff lines (r opens
+;; them), and P there posts the ones you keep as one GitHub review.
+;;
 ;; One GraphQL query through `gh' runs in the background every
 ;; `su-agents-prs-interval' seconds and on g, so the buffer never waits
 ;; for GitHub.
@@ -26,6 +30,16 @@
 (require 'seq)
 (require 'subr-x)
 (require 'tabulated-list)
+
+;; su-review, and Magit with it, loads only when a review is loaded or opened
+(declare-function su-review "su-review" (&optional directory recipient))
+(declare-function su-review--add "su-review" (file comment text &optional properties))
+(declare-function su-review--comment-file "su-review" ())
+(declare-function su-review--edit "su-review" (file id function))
+(declare-function su-review--read "su-review" (file))
+(declare-function org-todo "org" (&optional arg))
+(defvar su-review-general-path)
+(defvar su-review-post-marker)
 
 (defgroup su-agents-prs nil
   "The pull requests that need you."
@@ -412,38 +426,102 @@ many reviewer subagents.")
   "Directory the review worktrees are made in, one per pull request."
   :type 'directory)
 
+(defconst su-agents-prs--review-tools
+  '("Read" "Grep" "Glob" "Skill" "Agent"
+    "Bash(git diff *)" "Bash(git log *)" "Bash(git show *)" "Bash(git status *)"
+    "Bash(git blame *)" "Bash(git merge-base *)" "Bash(git rev-parse *)"
+    "Bash(git ls-files *)" "Bash(git grep *)"
+    "Bash(gh pr view *)" "Bash(gh pr diff *)" "Bash(gh search *)"
+    "Bash(grep *)" "Bash(head *)" "Bash(tail *)" "Bash(wc *)" "Bash(sort *)")
+  "The tools the headless review may use without asking: read-only ones
+and what /code-review needs.  It runs in dontAsk mode, so every other
+tool call is denied; none of these can push, post or write a file.
+Not `gh api', which can post.")
+
+(defun su-agents-prs--review-prompt (level url)
+  "The prompt of the headless review of pull request URL, at LEVEL if non-nil."
+  (format "Review the pull request %s with the code-review skill: run it with the arguments `%s`. Do every step it asks for, its subagents included. The person who asked reads the findings and posts the ones they keep themselves, so post nothing anywhere: no comments or reviews on GitHub (do not pass --comment), and change no files (do not pass --fix). This directory is a checkout of the pull request's head.
+
+The skill runs as a fork of you and ends with its findings as its text reply. When it has returned, your own final reply is read by a program: make it one JSON object and nothing else, no code fence, with every finding the skill reported, even one someone has raised on the pull request already:
+
+{\"summary\": \"the change and your verdict, in two or three sentences\",
+ \"findings\": [{\"id\": 1,
+               \"severity\": \"high, medium, low or nit\",
+               \"path\": \"the file, relative to the repository root\",
+               \"side\": \"RIGHT for an added or unchanged line, LEFT for a removed one\",
+               \"line\": \"its number in the file at the pull request's head for RIGHT, at its base for LEFT; a line inside the pull request's diff wherever the finding allows\",
+               \"start_line\": \"the first line when the finding covers a range of lines, else null\",
+               \"title\": \"one line\",
+               \"body\": \"why it is a problem, with the evidence\",
+               \"suggested_comment\": \"the comment to leave on that line, written to the author\"}]}
+
+line, start_line and id are numbers. Give null path and line for a finding about the pull request as a whole. With no findings, give an empty list."
+          url (string-join (delq nil (list level url)) " ")))
+
 (defun su-agents-prs--review-command (clone worktree number level url)
   "The shell command a review window runs.
 It fetches pull request NUMBER's head into CLONE as refs/su-reviews/NUMBER,
-which no branch uses, then checks it out detached in WORKTREE, made the
-first time and moved to the new head after, and runs Claude there with
-/code-review on its URL, at LEVEL if non-nil.  In its own worktree the review
-cannot switch the branch of an agent working in CLONE."
+which no branch uses, and origin's default branch, so the review diff's
+merge-base is current.  It checks the head out detached in WORKTREE,
+made the first time and moved to the new head after, writes URL to
+agent-review/pr-url in its git dir, and runs Claude there headless on
+`su-agents-prs--review-prompt' at LEVEL, with only
+`su-agents-prs--review-tools'.  Claude's result, whose final reply is
+the findings as JSON, goes to agent-review/result.json; whatever
+happened, it then calls `su-agents-prs-review-done' in Emacs.  In its own
+worktree the review cannot switch the branch of an agent working in
+CLONE.  Claude may not write to a git dir, so the shell writes the
+file.  A --json-schema answer does not do: the skill runs as a fork,
+which then ends with the structured output itself, so its report is
+lost."
   (let ((ref (concat "refs/su-reviews/" number))
         (q #'shell-quote-argument))
-    (format "cd %s && git fetch origin %s && { if [ -d %s ]; then git -C %s checkout --detach %s; else git worktree add --detach %s %s; fi; } && cd %s && claude %s"
+    (format "cd %s && git fetch origin %s %s && { if [ -d %s ]; then git -C %s checkout --detach %s; else git worktree add --detach %s %s; fi; } && cd %s && d=\"$(git rev-parse --absolute-git-dir)/agent-review\" && mkdir -p \"$d\" && rm -f \"$d/result.json\" && printf '%%s\\n' %s > \"$d/pr-url\" && claude -p %s --output-format json --permission-mode dontAsk --strict-mcp-config --tools %s --allowedTools %s > \"$d/result.json\"; emacsclient -s orchestrator -e %s"
             (funcall q clone)
             (funcall q (format "+refs/pull/%s/head:%s" number ref))
+            (funcall q (su-agents-prs--default-branch clone))
             (funcall q worktree) (funcall q worktree) (funcall q ref)
             (funcall q worktree) (funcall q ref)
             (funcall q worktree)
-            (funcall q (string-join (delq nil (list "/code-review" level url)) " ")))))
+            (funcall q url)
+            (funcall q (su-agents-prs--review-prompt level url))
+            ;; The built-in tools there are at all; Bash only as the allowed commands
+            "Read,Grep,Glob,Bash,Skill,Agent"
+            (mapconcat q su-agents-prs--review-tools " ")
+            (funcall q (format "%S" `(su-agents-prs-review-done ,worktree))))))
+
+(defun su-agents-prs--default-branch (clone)
+  "The name of origin's default branch in CLONE, as origin/HEAD says."
+  (string-remove-prefix "origin/" (car (process-lines "git" "-C" clone "symbolic-ref" "--short"
+                                                     "refs/remotes/origin/HEAD"))))
+
+(defun su-agents-prs--row-at-point ()
+  "The pull request at point, as its row."
+  (let ((url (or (tabulated-list-get-id) (user-error "No pull request on this line"))))
+    (seq-find (lambda (row) (equal (plist-get row :url) url)) su-agents-prs--rows)))
+
+(defun su-agents-prs--worktree (row)
+  "The review worktree of ROW's pull request."
+  (expand-file-name (format "%s-%s" (plist-get row :repo) (plist-get row :number))
+                    su-agents-prs-reviews-dir))
 
 (defun su-agents-prs-code-review (level)
-  "Start a new Claude session running /code-review on the pull request at point.
-It runs in a new tmux window in the tmux session this frame shows, so
-the agent dashboard lists it, in a worktree of its own at the pull
-request's head: see `su-agents-prs--review-command'.  The window does
-the fetch and checkout, so Emacs does not wait for them.  With a prefix
-argument, ask for the review LEVEL first; without, /code-review uses the
-level you used last.  Nothing is posted to GitHub."
+  "Review the pull request at point with a headless Claude /code-review.
+It runs in a new tmux window in the tmux session this frame shows, in a
+worktree of its own at the pull request's head: see
+`su-agents-prs--review-command'.  The window does the fetch and
+checkout, so Emacs does not wait for them.  When Claude is done, its
+findings become review comments on the diff lines, which r opens: see
+`su-agents-prs-review-done'.  With a prefix argument, ask for the review
+LEVEL first; without, /code-review uses the level you used last.
+Nothing is posted to GitHub; P in the review posts what you keep."
   (interactive (list (and current-prefix-arg
                           (completing-read "Review level: " su-agents-prs--review-levels nil t))))
-  (let* ((url (or (tabulated-list-get-id) (user-error "No pull request on this line")))
-         (row (seq-find (lambda (row) (equal (plist-get row :url) url)) su-agents-prs--rows))
+  (let* ((row (su-agents-prs--row-at-point))
+         (url (plist-get row :url))
          (clone (su-agents-prs--clone (plist-get row :repo)))
          (number (number-to-string (plist-get row :number)))
-         (worktree (expand-file-name (format "%s-%s" (plist-get row :repo) number) su-agents-prs-reviews-dir))
+         (worktree (su-agents-prs--worktree row))
          (tty (terminal-name (frame-terminal)))
          (session (and tty (string-prefix-p "/dev/" tty)
                        (ignore-errors (su-agents-prs--tmux "display-message" "-p" "-c" tty "#{session_name}"))))
@@ -455,8 +533,120 @@ level you used last.  Nothing is posted to GitHub."
     ;; Typed into the window's shell, so the window stays when Claude exits
     (su-agents-prs--tmux "send-keys" "-t" pane "-l" (su-agents-prs--review-command clone worktree number level url))
     (su-agents-prs--tmux "send-keys" "-t" pane "Enter")
-    (message "Reviewing %s#%s in tmux window review-%s, worktree %s; C-c a lists it"
+    (message "Reviewing %s#%s headless in tmux window review-%s, worktree %s; its findings load when it is done"
              (plist-get row :repo) number number (abbreviate-file-name worktree))))
+
+(defun su-agents-prs--file-line (rev path line)
+  "The text of LINE of PATH at REV, or the empty string if it has none."
+  (with-temp-buffer
+    (if (and (zerop (call-process "git" nil '(t nil) nil "show" (concat rev ":" path)))
+             (progn (goto-char (point-min))
+                    (zerop (forward-line (1- line))))
+             (not (eobp)))
+        (buffer-substring-no-properties (point) (line-end-position))
+      "")))
+
+(defun su-agents-prs--finding-text (finding)
+  "The text of the review comment made from FINDING.
+What it says and why, then `su-review-post-marker' and the suggested
+comment, which is what P posts unless you change it."
+  (format "[%s] %s\n\n%s\n\n%s\n%s"
+          (plist-get finding :severity) (plist-get finding :title)
+          (plist-get finding :body)
+          su-review-post-marker (plist-get finding :suggested_comment)))
+
+(defun su-agents-prs--add-finding (file base finding)
+  "Add FINDING to the comments FILE as an open comment.
+A finding on a removed line (LEFT) is read from BASE, any other from
+HEAD.  One with no line is on its file, LINE 0; one with no path is on
+the change as a whole, `su-review-general-path'."
+  (let* ((path (plist-get finding :path))
+         (line (and path (plist-get finding :line)))
+         (old (equal (plist-get finding :side) "LEFT"))
+         (start (plist-get finding :start_line)))
+    (su-review--add file
+                    (list (or path su-review-general-path)
+                          (if old "old" "new")
+                          (or line 0)
+                          (if line (su-agents-prs--file-line (if old base "HEAD") path line) ""))
+                    (su-agents-prs--finding-text finding)
+                    (append (list (cons "FINDING" (plist-get finding :id)))
+                            (and line start (< start line) (list (cons "START_LINE" start)))))))
+
+(defun su-agents-prs--parse-json (text)
+  "TEXT parsed as JSON, objects as plists, or nil if it is not JSON."
+  (condition-case nil
+      (json-parse-string text :object-type 'plist :array-type 'list
+                         :null-object nil :false-object nil)
+    (json-error nil)))
+
+(defun su-agents-prs--read-result (file)
+  "The review in Claude's result FILE: its final reply, parsed, or an error.
+The reply is read from its first { to its last }, should Claude wrap
+the JSON in a code fence or a sentence after all."
+  (unless (file-exists-p file)
+    (error "No %s: the window failed before Claude ran" (abbreviate-file-name file)))
+  (let* ((text (with-temp-buffer
+                 (insert-file-contents file)
+                 (string-trim (buffer-string))))
+         (result (or (su-agents-prs--parse-json text)
+                     (error "%s is not JSON, Claude failed: %s"
+                            (abbreviate-file-name file) (truncate-string-to-width text 200))))
+         (reply (or (plist-get result :result) ""))
+         (start (string-search "{" reply))
+         (end (and start (string-match "}[^}]*\\'" reply) (1+ (match-beginning 0))))
+         (review (and end (su-agents-prs--parse-json (substring reply start end)))))
+    (if (plist-member review :findings)
+        review
+      (error "Claude gave no findings (%s): %s"
+             (plist-get result :subtype) (truncate-string-to-width reply 200)))))
+
+(defun su-agents-prs--load-findings (worktree)
+  "Load the review in WORKTREE as open review comments; say what it did.
+Open comments from an earlier review of the pull request are resolved,
+as this one replaces them; your own comments are left alone."
+  (require 'su-review)
+  (unless (file-directory-p worktree)
+    (error "No worktree %s: the fetch or checkout failed" (abbreviate-file-name worktree)))
+  (let* ((default-directory (file-name-as-directory worktree))
+         (file (su-review--comment-file))
+         (dir (file-name-directory file))
+         (review (su-agents-prs--read-result (expand-file-name "result.json" dir)))
+         (findings (plist-get review :findings))
+         (base (car (process-lines "git" "merge-base" "HEAD" "origin/HEAD")))
+         (url (with-temp-buffer
+                (insert-file-contents (expand-file-name "pr-url" dir))
+                (string-trim (buffer-string)))))
+    (dolist (comment (su-review--read file))
+      (when (and (plist-get comment :finding) (equal (plist-get comment :state) "OPEN"))
+        (su-review--edit file (plist-get comment :id) (lambda () (org-todo "RESOLVED")))))
+    (when (plist-get review :summary)
+      (su-review--add file (list su-review-general-path "new" 0 "")
+                      (plist-get review :summary)
+                      '(("FINDING" . "summary"))))
+    (dolist (finding findings)
+      (su-agents-prs--add-finding file base finding))
+    (format "Review of %s ready: %d findings as comments; r on it in C-c p opens them"
+            url (length findings))))
+
+(defun su-agents-prs-review-done (worktree)
+  "Load the headless review in WORKTREE as review comments, and say so.
+The review window calls this when Claude exits.  Every finding becomes
+an open comment on its line, which you can edit (O in the review) and
+post with P.  A review that failed says why instead.  Returns what it
+says, which the window prints."
+  (message "%s" (condition-case err
+                    (su-agents-prs--load-findings worktree)
+                  (error (format "Review in %s failed: %s"
+                                 (abbreviate-file-name worktree) (error-message-string err))))))
+
+(defun su-agents-prs-open-review ()
+  "Open the review of the pull request at point, made with c."
+  (interactive)
+  (let ((worktree (su-agents-prs--worktree (su-agents-prs--row-at-point))))
+    (unless (file-directory-p worktree)
+      (user-error "No review of this pull request yet; c starts one"))
+    (su-review worktree)))
 
 (defun su-agents-prs-toggle-hidden ()
   "List the hidden and dismissed pull requests too, dimmed, or stop listing them.
@@ -483,6 +673,7 @@ On one of them, m or d brings it back."
   "d"   #'su-agents-prs-dismiss
   "D"   #'su-agents-prs-toggle-hidden
   "c"   #'su-agents-prs-code-review
+  "r"   #'su-agents-prs-open-review
   "U"   #'su-agents-prs-unhide-all
   "g"   #'su-agents-prs-refresh)
 
@@ -491,8 +682,10 @@ On one of them, m or d brings it back."
 RET copies the link, m hides one until it changes on GitHub, d
 dismisses one for good (until it is closed or merged), D lists the
 hidden and dismissed too, dimmed, where m or d on one brings it back,
-U brings them all back, c starts a Claude /code-review of one in a
-new tmux window (C-u c asks for the level), g fetches now.
+U brings them all back, c starts a headless Claude /code-review of
+one in a new tmux window (C-u c asks for the level), r opens its
+findings as review comments, where P posts the ones you keep, g
+fetches now.
 \\{su-agents-prs-mode-map}"
   (setq tabulated-list-format [("Why" 9 nil)
                                ("Repo" 24 nil)

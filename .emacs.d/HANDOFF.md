@@ -70,18 +70,96 @@ comes back. The mode line counts both. `D` lists them too, dimmed and marked
 `hidden` or `dismissed` (headings still count only the others), and `m` or `d` on one
 brings it back; `U` brings them all back.
 
-`c` on a PR starts a new interactive Claude session running `/code-review <PR URL>` (`C-u
-c` asks for low, medium, high, xhigh or max; the skill keeps max for an explicit ask,
-which picking it is). It runs in a new tmux window `review-<n>`, in the tmux session the frame
-shows, so the agent dashboard lists it. It works in a worktree of its own,
-`~/git/reviews/<repo>-<n>`, detached at the PR head, fetched from your `~/git/<repo>`
-clone as `refs/su-reviews/<n>`, a ref no branch uses: whether `/code-review` checks out
-the branch is unknown (its text is inside the binary), and in the main clone that
-could switch the branch under an agent working there. A second `c` moves the same
-worktree to the new head. The window runs the fetch, the checkout and Claude, so Emacs
-never waits. Nothing is posted to GitHub. Review worktrees stay until removed with
-`git -C ~/git/<repo> worktree remove ~/git/reviews/<repo>-<n>`. Left out on purpose: threads waiting for your
-reply, team review requests, GitLab.
+### Reviewing one with Claude: `c`, `r`, then `P`
+
+Idea from pr-radar: Claude reviews headless with read-only tools and an output
+contract, you see every comment, and only you post, as one review.
+
+1. **`c`** on a PR (`C-u c` asks for low, medium, high, xhigh or max; the skill keeps
+   max for an explicit ask, which picking it is; without, `/code-review` reuses the
+   level used last) opens a tmux window `review-<n>` in the tmux session the frame
+   shows. The window's shell fetches the PR head from your `~/git/<repo>` clone as
+   `refs/su-reviews/<n>` (a ref no branch uses, so the main clone's branch never moves
+   under an agent) plus origin's default branch (so the review diff's merge-base is
+   current), checks it out detached in `~/git/reviews/<repo>-<n>` (made the first time,
+   moved to the new head after), writes the PR URL to `<git dir>/agent-review/pr-url`,
+   and runs `claude -p` there. Emacs never waits. The window shows no progress while
+   Claude runs (`-p` prints only at the end), and the agent dashboard does not list it:
+   it reads only interactive sessions.
+2. Claude's prompt (`su-agents-prs--review-prompt`): run the code-review skill on the
+   URL at the level, every step and subagent, post nothing, change nothing, then make
+   the final reply one JSON object, `{"summary": ..., "findings": [{"id", "severity",
+   "path", "side" (RIGHT/LEFT), "line", "start_line", "title", "body",
+   "suggested_comment"}]}`. The shell redirects Claude's `--output-format json` result
+   to `<git dir>/agent-review/result.json`, then always runs
+   `emacsclient -s orchestrator -e '(su-agents-prs-review-done "<worktree>")'`.
+3. Its tools: `--permission-mode dontAsk` (anything not listed is denied, never asked;
+   Simon's default mode is `auto`, which would otherwise let a classifier approve
+   more), `--strict-mcp-config` (no MCP servers, so no GitHub MCP), `--tools
+   Read,Grep,Glob,Bash,Skill,Agent` (no Write, Edit or WebFetch at all), and
+   `--allowedTools Read Grep Glob Skill Agent` plus Bash only as `git diff/log/show/
+   status/blame/merge-base/rev-parse/ls-files/grep *`, `gh pr view *`, `gh pr diff *`,
+   `gh search *`, `grep/head/tail/wc/sort *` (`su-agents-prs--review-tools`). Not
+   `gh api`, which can post; the review asks for it and is refused, and says so.
+4. **The loader**, `su-agents-prs-review-done`: reads the reply (from its first `{` to
+   its last `}`, in case of a code fence), resolves the OPEN comments a previous load
+   made (property `FINDING`; your own comments are left alone), and adds the summary
+   and each finding as an OPEN su-review comment in the worktree's `detached.org`, with
+   extra properties `FINDING` and, for a range, `START_LINE`. The text is `[severity]
+   title`, the body, then a line `To post:` and the suggested comment. LINE_TEXT is read
+   from HEAD, or from the merge-base for a LEFT finding. A finding with a path but no
+   line is on its file (`LINE` 0); one with no path, and the summary, are on
+   `(general)`. These show at the top of the diff with the comments whose line is not
+   in it. A missing worktree, missing or empty `result.json`, non-JSON, or a reply
+   without a findings object each give a message saying which; the message also goes
+   back to the window. It does not open the review itself (it runs from emacsclient,
+   and would take over whatever window has focus); it says to press **`r`**, which opens
+   su-review on the PR's review worktree.
+5. **`P`** in the review buffer (it shadows `magit-push` there, as `A`, `R`, `S`, `O`
+   shadow Magit keys; only `N` is unbound on a diff line) posts, only in a worktree with
+   `agent-review/pr-url`. It takes the OPEN comments (not ADDRESSED or RESOLVED): those
+   whose line is in the diff go inline (`path`, `line` where the comment is now,
+   `side`, `start_line`/`start_side` for a range, moved with it), the rest go into the
+   overall body (as `` `path:line` `` and the text; `(general)` ones as plain text), as
+   GitHub takes review comments only on diff lines and rejects the whole review
+   otherwise. Of a comment with a `To post:` line, only what follows is posted; your
+   own comments are posted whole; replies never. It asks the event (COMMENT, APPROVE,
+   REQUEST_CHANGES, or `pending`, which leaves a pending review to submit on GitHub),
+   asks for an overall comment if there is none, shows `*review to post*` with the
+   exact text, asks `yes-or-no-p`, then runs `gh api --method POST
+   repos/<owner>/<repo>/pulls/<n>/reviews --input -` with `commit_id` = the worktree
+   HEAD. On success every posted comment becomes ADDRESSED with a reply `** posted`
+   linking the review, so it is never posted twice; on failure GitHub's and gh's error
+   text is the message and nothing changes. No `[claude]` prefix: Simon posts these.
+   Edit a comment before posting with `O`.
+
+Why not the more obvious ways (found in the real runs on smithy-apis#787, under
+`/tmp`): Claude's file tools may not write in a git dir at all, whatever the rule (and
+a path rule is `Edit(//abs/path)`, `Write(...)` rules are ignored), so the shell
+writes the file. `--json-schema` structured output was tried and failed twice: the
+skill runs as a fork, the fork also gets the StructuredOutput tool and ends with it,
+so its report is lost and the main agent reviews alone; a prompt telling the fork not
+to call it was ignored. A plain JSON final reply works: the third run returned the
+skill's one finding (high, `models/admin/networks.smithy` 782-794, in the diff), in
+55s for $0.63, with one denial (`gh api`), and the PR's reviews and comments were
+unchanged. At `low` the skill started no subagents, so the allowlist is untested
+with them.
+
+Tested in batch Emacs on a scratch tmux server (`tmux -L sutest-prs -f /dev/null`
+through a wrapper on `PATH`, panes `/bin/sh`, and once `zsh -f`) against a scratch
+repo with a bare origin `eero-inc/demo.git` and a `refs/pull/7/head`
+(`/tmp/sut/make-repo.sh`), with fake `claude`, `gh` and `emacsclient` that log their
+arguments and stdin: 65 checks, all passing, for `c`/`r` bindings, the window's
+fetch, worktree, `pr-url` and `result.json`, Claude's arguments, the emacsclient call,
+the loader (RIGHT, LEFT, range, file, general, outside the diff, a second load
+resolving the first, your comment kept), `P` bound at a diff line, the JSON posted
+(endpoint, commit, event, 4 inline comments, the body), the preview, ADDRESSED after,
+a second `P` posting nothing, a refused post showing GitHub's 422 text and leaving the
+comment OPEN, `pending` sending no event, and each loader failure message. Review
+worktrees stay until removed with `git -C ~/git/<repo> worktree remove
+~/git/reviews/<repo>-<n>`, which deletes their comments too.
+
+Left out on purpose: threads waiting for your reply, team review requests, GitLab.
 
 ## Restoring the sessions after a reboot
 
@@ -165,7 +243,11 @@ PR:"), `k` kill,
 reboot, `W` save the session record and tmux layout now, `?` help including the states.
 
 Review buffer: `c` comment on the line (not `C`: Magit binds that on diff lines), `A`
-reply, `R` resolve, `S` submit, `O` open the comments file. A comment is written in a
+reply, `R` resolve, `S` submit, `P` post to the pull request (a review made with `c`
+in `C-c p` only), `O` open the comments file.
+
+Pull requests buffer: `RET` copy link, `m` hide, `d` dismiss, `D` list put away, `U`
+bring all back, `c` headless Claude review, `r` open its comments, `g` fetch. A comment is written in a
 compose buffer: `C-c C-c` saves, `C-c C-k` cancels.
 
 Mode line: `⚑N` agents blocked on you (`waiting` or `asks`), `✓N` results you have not
@@ -214,9 +296,11 @@ On a new machine: recreate the skill symlink and the three hook entries.
 Comments live in `<git dir>/agent-review/<branch>.org` (`detached.org` on a detached
 HEAD). The git dir is per worktree, so the file is never committed or in the diff. One
 top-level heading per comment, states `OPEN`, `ADDRESSED`, `RESOLVED`, properties `ID`,
-`PATH` (not `FILE`: Org reserves it), `SIDE`, `LINE`, `SHA`, `LINE_TEXT`. A comment follows
+`PATH` (not `FILE`: Org reserves it), `SIDE`, `LINE`, `SHA`, `LINE_TEXT`, and on comments
+from a headless PR review also `FINDING` and `START_LINE`; `LINE` 0 is a comment on a
+file, or with `PATH` `(general)` on the whole change. A comment follows
 its line by text, nearest to the old line number, and is shown as outdated only when the
-text is gone.
+text is gone. The same directory holds `pr-url` and `result.json` for a PR review.
 
 `/address-review` (`claude/skills/address-review/SKILL.md`): the receiving agent owns the
 review and is the only writer of the comments file. It answers questions itself; change
@@ -311,3 +395,8 @@ bindings only when it loads; `magit-diff-refine-hunk 'all`. claude-code-ide move
    section 4: Simon's local review comments arrive as `/address-review`; triage them and
    run the fixes like any finding.
 3. Delete `/tmp/su-test` and `/tmp/surev-test` when no longer needed.
+4. Try `c`, `r`, `P` for real once loaded (only batch-tested so far). The PR review
+   test is kept in `/tmp/sut`: `sh make-repo.sh`, start `tmux -L sutest-prs -f
+   /dev/null` with `/tmp/sut/bin` first in `PATH` and `default-shell /bin/sh`, then
+   `emacs -Q --batch -L lisp -l /tmp/sut/test-prs.el` from `.emacs.d`. Delete it when
+   no longer needed.

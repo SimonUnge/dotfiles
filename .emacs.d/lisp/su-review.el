@@ -7,7 +7,9 @@
 ;; which is shown under that line.  S submits the review: it sends
 ;; `/address-review <comments file> <worktree>' to the Claude that owns
 ;; the work, which answers each comment in the same file.  Its replies
-;; show up as they are written.
+;; show up as they are written.  In the review of a pull request, made
+;; with c in `su-agents-prs', P posts the open comments to it as one
+;; GitHub review instead.
 ;;
 ;; Comments live in <git dir>/agent-review/<branch>.org.  The git dir is
 ;; per worktree and outside the working tree, so the file is never
@@ -89,8 +91,19 @@ file per worktree."
      (delay-mode-hooks (org-mode))
      ,@body))
 
+(defun su-review--body-text ()
+  "The comment under the heading at point, without its replies or indent."
+  (save-excursion
+    (org-end-of-meta-data t)
+    (let ((start (point)))
+      (outline-next-heading)
+      (string-trim (replace-regexp-in-string
+                    "^  " "" (buffer-substring-no-properties start (point)))))))
+
 (defun su-review--read (file)
-  "Every comment in FILE as a plist."
+  "Every comment in FILE as a plist.
+START_LINE, the first line of a range, and FINDING, the finding of a
+headless pull request review it came from, are only on some."
   (su-review--with-file file
     (org-map-entries
      (lambda ()
@@ -99,13 +112,23 @@ file per worktree."
              :file (org-entry-get nil "PATH")
              :side (org-entry-get nil "SIDE")
              :line (string-to-number (org-entry-get nil "LINE"))
+             :start-line (when-let* ((start (org-entry-get nil "START_LINE")))
+                           (string-to-number start))
+             :finding (org-entry-get nil "FINDING")
              :line-text (org-entry-get nil "LINE_TEXT")
-             :thread (su-review--thread-text)))
+             :thread (su-review--thread-text)
+             :body (su-review--body-text)))
      "LEVEL=1")))
 
 (defun su-review--indent (text)
   "TEXT with every line indented, so no line can start an Org heading."
   (replace-regexp-in-string "^" "  " (string-trim text)))
+
+(defun su-review--append-reply (author text)
+  "Append a reply by AUTHOR with TEXT to the comment at point."
+  (org-end-of-subtree t t)
+  (unless (bolp) (insert "\n"))
+  (insert (format "** %s\n%s\n" author (su-review--indent text))))
 
 (defun su-review--edit (file id function)
   "Call FUNCTION at the heading of comment ID in FILE, then save FILE."
@@ -115,8 +138,9 @@ file per worktree."
     (funcall function)
     (write-region nil nil file nil 'silent)))
 
-(defun su-review--add (file comment text)
-  "Append COMMENT (file, side, line, line text) with TEXT to FILE."
+(defun su-review--add (file comment text &optional properties)
+  "Append COMMENT (file, side, line, line text) with TEXT to FILE.
+PROPERTIES, an alist of names and values, are added to the usual ones."
   (make-directory (file-name-directory file) t)
   (su-review--with-file file
     (when (= (point-min) (point-max))
@@ -126,9 +150,12 @@ file per worktree."
       (goto-char (point-max))
       (unless (bolp) (insert "\n"))
       (pcase-let ((`(,path ,side ,line ,line-text) comment))
-        (insert (format "* OPEN %s:%d\n:PROPERTIES:\n:ID: %d\n:PATH: %s\n:SIDE: %s\n:LINE: %d\n:SHA: %s\n:LINE_TEXT: %s\n:END:\n%s\n"
+        (insert (format "* OPEN %s:%d\n:PROPERTIES:\n:ID: %d\n:PATH: %s\n:SIDE: %s\n:LINE: %d\n:SHA: %s\n:LINE_TEXT: %s\n%s:END:\n%s\n"
                         path line id path side line (magit-rev-parse "HEAD")
-                        (string-trim line-text) (su-review--indent text)))))
+                        (string-trim line-text)
+                        (mapconcat (pcase-lambda (`(,name . ,value)) (format ":%s: %s\n" name value))
+                                   properties "")
+                        (su-review--indent text)))))
     (write-region nil nil file nil 'silent)))
 
 ;;; Diff positions
@@ -180,19 +207,19 @@ above it move it."
     table))
 
 (defun su-review--locate (comment lines)
-  "Where COMMENT's line is in the diff LINES: the position, or nil.
+  "Where COMMENT's line is in the diff LINES: (LINE . POSITION), or nil.
 Of the lines with the comment's text in its file, the nearest to the
 line number it was written on."
   (let ((line (plist-get comment :line)))
-    (cdr (seq-reduce (lambda (best candidate)
-                       (if (or (null best)
-                               (< (abs (- (car candidate) line)) (abs (- (car best) line))))
-                           candidate
-                         best))
-                     (gethash (list (plist-get comment :file) (plist-get comment :side)
-                                    (plist-get comment :line-text))
-                              lines)
-                     nil))))
+    (seq-reduce (lambda (best candidate)
+                  (if (or (null best)
+                          (< (abs (- (car candidate) line)) (abs (- (car best) line))))
+                      candidate
+                    best))
+                (gethash (list (plist-get comment :file) (plist-get comment :side)
+                               (plist-get comment :line-text))
+                         lines)
+                nil)))
 
 (defun su-review--line-at-point ()
   "The diff line at point as (FILE SIDE LINE TEXT)."
@@ -205,6 +232,16 @@ line number it was written on."
       (_ (user-error "Put point on a changed or context line of a hunk")))))
 
 ;;; Showing the comments
+
+(defconst su-review-general-path "(general)"
+  "The PATH of a comment on the change as a whole, which has LINE 0.
+A comment on a file but no line of it has the file's PATH and LINE 0.")
+
+(defun su-review--where (comment)
+  "Where COMMENT is, as path:line, or the path alone when it is on no line."
+  (if (zerop (plist-get comment :line))
+      (plist-get comment :file)
+    (format "%s:%d" (plist-get comment :file) (plist-get comment :line))))
 
 (defun su-review--thread-string (comment &optional where)
   "COMMENT as the block shown in the diff, headed by WHERE if given."
@@ -237,7 +274,7 @@ line number it was written on."
         outdated)
     (dolist (comment (su-review--read su-review--file))
       (unless (equal (plist-get comment :state) "RESOLVED")
-        (if-let* ((pos (su-review--locate comment lines)))
+        (if-let* ((pos (cdr (su-review--locate comment lines))))
             (su-review--show-at pos (su-review--thread-string comment)
                                 (list (plist-get comment :id)))
           (push comment outdated))))
@@ -245,12 +282,10 @@ line number it was written on."
       (setq outdated (nreverse outdated))
       (su-review--show-at
        (point-min)
-       (concat (propertize "  Outdated: the line these are on changed, or is not in this diff\n"
+       (concat (propertize "  Not on a line of this diff: the line changed, is not in the diff, or there is none\n"
                            'face 'bold)
                (mapconcat (lambda (comment)
-                            (su-review--thread-string
-                             comment (format "%s:%d" (plist-get comment :file)
-                                             (plist-get comment :line))))
+                            (su-review--thread-string comment (su-review--where comment)))
                           outdated ""))
        (mapcar (lambda (comment) (plist-get comment :id)) outdated)))))
 
@@ -360,10 +395,7 @@ outdated block, which is shown under the first line."
          (su-review--edit su-review--file id
                           (lambda ()
                             (org-todo "OPEN")
-                            (org-end-of-subtree t t)
-                            (unless (bolp) (insert "\n"))
-                            (insert (format "** %s\n%s\n" (user-login-name)
-                                            (su-review--indent text))))))))))
+                            (su-review--append-reply (user-login-name) text))))))))
 
 (defun su-review-resolve ()
   "Resolve the comment under the line at point, which hides it."
@@ -402,6 +434,142 @@ subagents the status hook never saw."
     (su-agents-send-to (cdr choice) (format "/address-review %s %s" su-review--file su-review--root))
     (message "Review sent to %s" (car choice))))
 
+;;; Posting to the pull request
+
+(defconst su-review-post-marker "To post:"
+  "A line that starts the part of a comment P posts.
+A comment without the line is posted whole.")
+
+(defun su-review--pull-request ()
+  "This review's pull request as (OWNER REPO NUMBER URL).
+Read from agent-review/pr-url, which only a review started with c in
+the pull requests buffer has."
+  (let ((file (expand-file-name "pr-url" (file-name-directory su-review--file))))
+    (unless (file-exists-p file)
+      (user-error "Not the review of a pull request: c in C-c p starts one"))
+    (let ((url (string-trim (with-temp-buffer
+                              (insert-file-contents file)
+                              (buffer-string)))))
+      (unless (string-match "github\\.com/\\([^/]+\\)/\\([^/]+\\)/pull/\\([0-9]+\\)" url)
+        (error "No pull request URL in %s" file))
+      (list (match-string 1 url) (match-string 2 url) (match-string 3 url) url))))
+
+(defun su-review--posted-text (comment)
+  "The text of COMMENT that is posted: after `su-review-post-marker', or all."
+  (let ((body (plist-get comment :body)))
+    (if (string-match (concat "^" (regexp-quote su-review-post-marker) "\n") body)
+        (string-trim (substring body (match-end 0)))
+      body)))
+
+(defun su-review--to-post ()
+  "The open comments as (INLINE . ELSEWHERE).
+INLINE are those on a line of this diff, each as (COMMENT . LINE), LINE
+being where it is now; ELSEWHERE the rest, which go in the review's
+overall comment, as GitHub takes review comments only on diff lines."
+  (let ((lines (su-review--diff-lines))
+        inline elsewhere)
+    (dolist (comment (su-review--read su-review--file))
+      (when (equal (plist-get comment :state) "OPEN")
+        (if-let* ((at (su-review--locate comment lines)))
+            (push (cons comment (car at)) inline)
+          (push comment elsewhere))))
+    (cons (nreverse inline) (nreverse elsewhere))))
+
+(defun su-review--github-comment (comment line)
+  "COMMENT, now on LINE, as a comment of a GitHub review.
+A range keeps its length when the comment has moved."
+  (let* ((side (if (equal (plist-get comment :side) "old") "LEFT" "RIGHT"))
+         (start (plist-get comment :start-line))
+         (start (and start (+ start (- line (plist-get comment :line))))))
+    `(:path ,(plist-get comment :file) :line ,line :side ,side
+            :body ,(su-review--posted-text comment)
+            ,@(and start (< 0 start line) `(:start_line ,start :start_side ,side)))))
+
+(defun su-review--overall-body (comments)
+  "The overall comment of the review, from COMMENTS not on a diff line."
+  (mapconcat (lambda (comment)
+               (if (equal (plist-get comment :file) su-review-general-path)
+                   (su-review--posted-text comment)
+                 (format "`%s`\n\n%s" (su-review--where comment) (su-review--posted-text comment))))
+             comments "\n\n"))
+
+(defun su-review--show-post (url commit event body comments)
+  "Show what posting sends: to URL at COMMIT as EVENT, BODY and COMMENTS."
+  (with-current-buffer (get-buffer-create "*review to post*")
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert (format "Pull request %s\nCommit %s\nAs %s\n\nOverall comment:\n\n%s\n\n%d inline comments:\n"
+                      url commit (or event "a pending review, submitted later on GitHub")
+                      (if (string-empty-p body) "(none)" body) (length comments)))
+      (dolist (comment comments)
+        (insert (format "\n----- %s:%s%d (%s)\n%s\n"
+                        (plist-get comment :path)
+                        (if-let* ((start (plist-get comment :start_line))) (format "%d-" start) "")
+                        (plist-get comment :line) (plist-get comment :side)
+                        (plist-get comment :body)))))
+    (goto-char (point-min))
+    (special-mode)
+    (display-buffer (current-buffer))))
+
+(defun su-review--gh-post (path json)
+  "POST JSON to the GitHub API PATH with gh and return the parsed response.
+On failure, a user error with what GitHub and gh said."
+  (let ((stderr (make-temp-file "su-review-gh")))
+    (unwind-protect
+        (with-temp-buffer
+          (insert json)
+          (unless (zerop (call-process-region (point-min) (point-max) "gh" t (list t stderr) nil
+                                              "api" "--method" "POST" path "--input" "-"))
+            (user-error "GitHub refused the review: %s %s"
+                        (string-trim (buffer-string))
+                        (string-trim (with-temp-buffer
+                                       (insert-file-contents stderr)
+                                       (buffer-string)))))
+          (json-parse-string (buffer-string) :object-type 'plist :null-object nil :false-object nil))
+      (delete-file stderr))))
+
+(defun su-review-post ()
+  "Post the open comments to the pull request as one GitHub review.
+Only in the review of a pull request started with c in the pull
+requests buffer.  Comments on a line of the diff are posted on it, the
+rest in the review's overall comment.  Of a comment with a line
+\"To post:\", only what follows it is posted.  Asks for the review's
+event, shows the exact text, and posts only when you confirm.  Posted
+comments are marked ADDRESSED, with a reply that links the review, so
+they are not posted again."
+  (interactive)
+  (pcase-let* ((`(,owner ,repo ,number ,url) (su-review--pull-request))
+               (`(,inline . ,elsewhere) (su-review--to-post)))
+    (unless (or inline elsewhere)
+      (user-error "No open comments to post"))
+    (let* ((event (completing-read "Post as: " '("COMMENT" "APPROVE" "REQUEST_CHANGES" "pending") nil t))
+           (event (unless (equal event "pending") event))
+           (body (su-review--overall-body elsewhere))
+           (body (if (string-empty-p body)
+                     (string-trim (read-string "Overall comment (empty for none): "))
+                   body))
+           (comments (mapcar (pcase-lambda (`(,comment . ,line)) (su-review--github-comment comment line))
+                             inline))
+           (commit (magit-rev-parse "HEAD")))
+      (su-review--show-post url commit event body comments)
+      (unless (yes-or-no-p (format "Post %d inline comments%s to %s? "
+                                   (length comments) (if (string-empty-p body) "" " and the overall one") url))
+        (user-error "Nothing posted"))
+      (let* ((review (su-review--gh-post
+                      (format "repos/%s/%s/pulls/%s/reviews" owner repo number)
+                      (json-serialize `(:commit_id ,commit
+                                        :comments ,(vconcat comments)
+                                        ,@(and event `(:event ,event))
+                                        ,@(and (not (string-empty-p body)) `(:body ,body))))))
+             (link (plist-get review :html_url)))
+        (dolist (comment (append (mapcar #'car inline) elsewhere))
+          (su-review--edit su-review--file (plist-get comment :id)
+                           (lambda ()
+                             (org-todo "ADDRESSED")
+                             (su-review--append-reply "posted" link))))
+        (su-review--render)
+        (message (if event "Posted %s" "Saved as a pending review, submit it on GitHub: %s") link)))))
+
 (defconst su-review--hooks
   '((magit-refresh-buffer-hook . su-review--render)
     (window-buffer-change-functions . su-review--on-shown)
@@ -419,6 +587,7 @@ subagents the status hook never saw."
   "A" #'su-review-reply
   "R" #'su-review-resolve
   "S" #'su-review-submit
+  "P" #'su-review-post
   "O" #'su-review-open-file)
 
 (define-minor-mode su-review-mode
