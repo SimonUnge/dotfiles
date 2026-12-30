@@ -411,12 +411,12 @@ when you ask for it in so many words.")
   "Directory the review worktrees are made in, one per pull request."
   :type 'directory)
 
-(defun su-agents-prs--review-command (clone worktree number level)
+(defun su-agents-prs--review-command (clone worktree number level url)
   "The shell command a review window runs.
 It fetches pull request NUMBER's head into CLONE as refs/su-reviews/NUMBER,
 which no branch uses, then checks it out detached in WORKTREE, made the
 first time and moved to the new head after, and runs Claude there with
-/code-review, at LEVEL if non-nil.  In its own worktree the review
+/code-review on its URL, at LEVEL if non-nil.  In its own worktree the review
 cannot switch the branch of an agent working in CLONE."
   (let ((ref (concat "refs/su-reviews/" number))
         (q #'shell-quote-argument))
@@ -426,7 +426,7 @@ cannot switch the branch of an agent working in CLONE."
             (funcall q worktree) (funcall q worktree) (funcall q ref)
             (funcall q worktree) (funcall q ref)
             (funcall q worktree)
-            (funcall q (string-join (delq nil (list "/code-review" level number)) " ")))))
+            (funcall q (string-join (delq nil (list "/code-review" level url)) " ")))))
 
 (defun su-agents-prs-code-review (level)
   "Start a new Claude session running /code-review on the pull request at point.
@@ -452,7 +452,7 @@ level you used last.  Nothing is posted to GitHub."
                               (list "-n" (concat "review-" number) "-c" clone)))))
     (make-directory su-agents-prs-reviews-dir t)
     ;; Typed into the window's shell, so the window stays when Claude exits
-    (su-agents-prs--tmux "send-keys" "-t" pane "-l" (su-agents-prs--review-command clone worktree number level))
+    (su-agents-prs--tmux "send-keys" "-t" pane "-l" (su-agents-prs--review-command clone worktree number level url))
     (su-agents-prs--tmux "send-keys" "-t" pane "Enter")
     (message "Reviewing %s#%s in tmux window review-%s, worktree %s; C-c a lists it"
              (plist-get row :repo) number number (abbreviate-file-name worktree))))

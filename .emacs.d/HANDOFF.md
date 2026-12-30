@@ -70,7 +70,7 @@ comes back. The mode line counts both. `D` lists them too, dimmed and marked
 `hidden` or `dismissed` (headings still count only the others), and `m` or `d` on one
 brings it back; `U` brings them all back.
 
-`c` on a PR starts a new interactive Claude session running `/code-review <n>` (`C-u
+`c` on a PR starts a new interactive Claude session running `/code-review <PR URL>` (`C-u
 c` asks for low, medium, high or xhigh; max is left out, as the skill keeps it for an
 explicit ask). It runs in a new tmux window `review-<n>`, in the tmux session the frame
 shows, so the agent dashboard lists it. It works in a worktree of its own,
