@@ -60,6 +60,24 @@ Then sort each open comment into one of three kinds:
 - **A request you think is wrong.** Do not make it. Reply with the concrete
   reason, so Simon can decide.
 
+## A pull request under review
+
+If the worktree's git dir has `agent-review/pr-url` (the comments file sits
+beside it), the worktree is a checkout of someone else's pull request, at that
+URL, that Simon is reviewing. His comments are either questions for you or
+comments he will post to the author himself. Then you only answer:
+
+- Reply to each `OPEN` comment that asks you something: what the code does,
+  whether a concern holds, what the author probably meant, or better wording
+  for a comment he will post. Read the code, and run read-only git and `gh pr
+  view`/`gh pr diff` to answer. Then set it `ADDRESSED`, unless it asks for
+  wording: leave that one `OPEN`, so Simon can edit it and post it.
+- Leave alone a comment written to the author, not to you, and one whose last
+  reply is already yours.
+- There is no fix round. Change no code and no file but the comments file,
+  commit nothing, and post nothing to GitHub or anywhere else. Simon posts
+  from Emacs.
+
 ## The fix round
 
 Make all the change requests for one worktree as one round, not one per

@@ -165,6 +165,39 @@ was just pushed.
    linking the review, so it is never posted twice; on failure GitHub's and gh's error
    text is the message and nothing changes. No `[claude]` prefix: Simon posts these.
    Edit a comment before posting with `O`.
+6. **`S`** in the review buffer asks questions: in a review worktree (one with
+   `pr-url`) the Claude only answers. The loader keeps the headless run's
+   `session_id` (a field of the `--output-format json` result) in `<git
+   dir>/agent-review/session-id`, even when the review failed. `S` sends to a Claude
+   already running in the worktree (the same lookup as for agent work: the dashboard
+   row it was opened from, then any Claude whose pane is in the worktree), as a
+   bracketed paste. With none, `su-agents-prs-ask` types into the shell of tmux window
+   `review-<n>` (made in the worktree if gone; refused while it runs something else,
+   such as the headless review) `cd <worktree> && claude <prompt> --resume
+   <session-id>` (plain `claude <prompt>` without a session id), interactive, so the
+   dashboard lists it and Simon can talk to it directly; the prompt as the initial
+   argument means no waiting for it to be ready. The prompt
+   (`su-agents-prs-ask-prompt`) names the comments file, the worktree and the URL and
+   asks for the address-review skill's new section "A pull request under review":
+   reply to the OPEN comments that ask Claude something and set them ADDRESSED (so `P`
+   does not post a question meant for Claude), but leave a wording request OPEN for
+   Simon to edit and post; leave comments meant for the author alone; no fix round, no
+   code changes, no commits, no posting. The skill is reused rather than a separate
+   prompt because its file format and reply protocol are the same; the new section
+   turns the fix round off. Restricted: `--permission-mode manual` (not Simon's
+   `auto`, whose classifier could approve a code edit), `--strict-mcp-config`,
+   `--tools Read,Grep,Glob,Bash,Skill,Agent,Edit` (no Write, NotebookEdit, WebFetch),
+   the review's read-only tools allowed without asking, and `--disallowedTools
+   Edit(./**)` (every file of the worktree; the comments file is outside it, in the
+   git dir) plus `git commit/push/checkout/switch/reset/rebase/stash` and `gh api`,
+   `gh pr comment/review/merge/close/edit`, `gh issue`, denied even if approved by
+   mistake. Not restricted: Edit cannot be allowed for the comments file alone, as
+   Claude asks a person before any write in a git dir whatever the rules, so Simon
+   approves each reply's edit (or allows it for the session); other Bash commands ask
+   rather than being denied, as a full read-only allowlist of shell commands is not
+   possible. Outside a review worktree `S` is as before (`/address-review` to the
+   agent working there). The review buffer redraws when the comments file changes, as
+   before (a `file-notify` watch on its directory).
 
 Why not the more obvious ways (found in the real runs on smithy-apis#787, under
 `/tmp`): Claude's file tools may not write in a git dir at all, whatever the rule (and
@@ -183,7 +216,7 @@ through a wrapper on `PATH`, panes `/bin/sh`, and once `zsh -f`) against a scrat
 repo with a bare origin `eero-inc/demo.git` and a `refs/pull/7/head`
 (`/tmp/sut/make-repo.sh`), with fake `claude`, `gh` and `emacsclient` that log their
 arguments and stdin (`gh pr view` answers the state in `/tmp/sut/gh-state/<n>`):
-108 checks, all passing (`bash /tmp/sut/run.sh`), for `c`/`r`
+151 checks, all passing (`bash /tmp/sut/run.sh`), for `c`/`r`
 bindings, `c`'s shell command unchanged by the shared checkout (but for `rm -f
 result.json` now after `pr-url` is written), the window's fetch, worktree, `pr-url`
 and `result.json`, Claude's arguments, the emacsclient call,
@@ -200,15 +233,31 @@ unreachable origin (git's text, no worktree), ready after its window is gone (on
 the message), and removal: merged and closed ones removed with their refs, open ones
 off the lists, listed ones (not even asked) and ones whose state check failed kept,
 only `gh pr view` called, a closed one with local changes kept with git's reason said
-once over two fetches, and `k` (asks, no keeps it, yes removes it and its ref, local
-changes kept and said each time, no worktree).
+once over two fetches, `k` (asks, no keeps it, yes removes it and its ref, local
+changes kept and said each time, no worktree), submodules (the scratch repo has one,
+`lib`, from a bare `sub.git`: plain `worktree remove` refuses, a clean worktree with
+it initialized is removed, one with a change inside it kept and the change said), and
+`S`: the session id kept, `S` bound, no Claude there (types into the existing
+`review-7` window, `--resume <id>`, interactive, in the worktree, the prompt's file,
+worktree, URL and its ban on changes, commits and posting, every restricting
+argument, no Write), the fake Claude's reply in the file and the review redrawn with
+it, no session id and no window (a plain `claude` with the prompt in a new window), a
+busy window refused, a Claude already there (the prompt pasted into its pane, none
+started), and outside a PR review (the old refusal, and `/address-review` sent). The
+redraw is driven by a synthetic `file-notify` event: batch Emacs in this sandbox gets
+no inotify events at all (checked again with a bare probe).
 
 ### Removing review worktrees
 
-A review worktree goes with `git -C ~/git/<repo> worktree remove` (never `--force`) and
-its `refs/su-reviews/<n>` with `git update-ref -d`, in the background. This deletes its
-su-review comments too, as they live in the worktree's git dir; for a merged or closed
-PR that is intended, and `k` asks first.
+A review worktree goes, in the background, only if `git -C <dir> status --porcelain
+--ignore-submodules=none` is empty (no change, untracked files and changes inside
+submodules included); then with `git -C ~/git/<repo> worktree remove --force` and its
+`refs/su-reviews/<n>` with `git update-ref -d`. `--force` is needed because git
+refuses any worktree with submodules without it ("working trees containing submodules
+cannot be moved or removed"), clean or not, which every cloud worktree is; the status
+check first keeps the no-local-changes rule. It also drops ignored files, such as
+build output. Removal deletes the worktree's su-review comments too, as they live in
+its git dir; for a merged or closed PR that is intended, and `k` asks first.
 
 - **By itself** (`su-agents-prs--clean-reviews`, after every successful fetch): each
   directory `<repo>-<n>` under `~/git/reviews` whose PR the fetch did not list has its
@@ -217,8 +266,9 @@ PR that is intended, and `k` asks first.
   is one small call per unlisted worktree per fetch, so it is repeated every fetch,
   not remembered: one closed later is still found. A failed call keeps the worktree.
   One that is being prepared, checked or removed is skipped.
-- **Local changes**: git refuses, the worktree stays, and "Kept review worktree ... of
-  repo#n (closed): <git's text>" is said once per Emacs session; it is retried silently
+- **Local changes**: the worktree stays, and "Kept review worktree ... of repo#n
+  (closed): it has local changes:" with the status lines (or git's text if git
+  failed) is said once per Emacs session; it is retried silently
   on each fetch, so it goes once the changes are committed or dropped.
 - **`k`** on a row (`su-agents-prs-remove-review`): `y-or-n-p` "Remove <dir> and its
   review comments?", then the same removal; a refusal is said every time. No worktree:
@@ -308,7 +358,8 @@ PR:"), `k` kill,
 reboot, `W` save the session record and tmux layout now, `?` help including the states.
 
 Review buffer: `c` comment on the line (not `C`: Magit binds that on diff lines), `A`
-reply, `R` resolve, `S` submit, `P` post to the pull request (a review opened with `r`
+reply, `R` resolve, `S` submit (in a PR review: ask a Claude, started if none runs), `P`
+post to the pull request (a review opened with `r`
 or made with `c` in `C-c p` only), `O` open the comments file.
 
 Pull requests buffer: `RET` copy link, `m` hide, `d` dismiss, `D` list put away, `U`
@@ -366,7 +417,7 @@ top-level heading per comment, states `OPEN`, `ADDRESSED`, `RESOLVED`, propertie
 from a headless PR review also `FINDING` and `START_LINE`; `LINE` 0 is a comment on a
 file, or with `PATH` `(general)` on the whole change. A comment follows
 its line by text, nearest to the old line number, and is shown as outdated only when the
-text is gone. The same directory holds `pr-url` and `result.json` for a PR review.
+text is gone. The same directory holds `pr-url`, `result.json` and `session-id` for a PR review.
 
 `/address-review` (`claude/skills/address-review/SKILL.md`): the receiving agent owns the
 review and is the only writer of the comments file. It answers questions itself; change

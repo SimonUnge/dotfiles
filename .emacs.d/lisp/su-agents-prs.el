@@ -517,6 +517,24 @@ ends with the structured output itself, so its report is lost."
   (expand-file-name (format "%s-%s" (plist-get row :repo) (plist-get row :number))
                     su-agents-prs-reviews-dir))
 
+(defun su-agents-prs--new-window (number dir)
+  "A new tmux window review-NUMBER in DIR, in the tmux session this frame
+shows; its pane's id."
+  (let* ((tty (terminal-name (frame-terminal)))
+         (session (and tty (string-prefix-p "/dev/" tty)
+                       (ignore-errors (su-agents-prs--tmux "display-message" "-p" "-c" tty "#{session_name}")))))
+    (apply #'su-agents-prs--tmux
+           (append (list "new-window" "-d" "-P" "-F" "#{pane_id}")
+                   (and session (list "-t" (concat "=" session ":")))
+                   (list "-n" (concat "review-" number) "-c" dir)))))
+
+(defun su-agents-prs--type (pane command)
+  "Type COMMAND into the shell of PANE and press Enter.
+Typed, not run as the window's command, so the window stays when it
+exits."
+  (su-agents-prs--tmux "send-keys" "-t" pane "-l" command)
+  (su-agents-prs--tmux "send-keys" "-t" pane "Enter"))
+
 (defun su-agents-prs-code-review (level)
   "Review the pull request at point with a headless Claude /code-review.
 It runs in a new tmux window in the tmux session this frame shows, in a
@@ -533,18 +551,10 @@ Nothing is posted to GitHub; P in the review posts what you keep."
          (url (plist-get row :url))
          (clone (su-agents-prs--clone (plist-get row :repo)))
          (number (number-to-string (plist-get row :number)))
-         (worktree (su-agents-prs--worktree row))
-         (tty (terminal-name (frame-terminal)))
-         (session (and tty (string-prefix-p "/dev/" tty)
-                       (ignore-errors (su-agents-prs--tmux "display-message" "-p" "-c" tty "#{session_name}"))))
-         (pane (apply #'su-agents-prs--tmux
-                      (append (list "new-window" "-d" "-P" "-F" "#{pane_id}")
-                              (and session (list "-t" (concat "=" session ":")))
-                              (list "-n" (concat "review-" number) "-c" clone)))))
+         (worktree (su-agents-prs--worktree row)))
     (make-directory su-agents-prs-reviews-dir t)
-    ;; Typed into the window's shell, so the window stays when Claude exits
-    (su-agents-prs--tmux "send-keys" "-t" pane "-l" (su-agents-prs--review-command clone worktree number level url))
-    (su-agents-prs--tmux "send-keys" "-t" pane "Enter")
+    (su-agents-prs--type (su-agents-prs--new-window number clone)
+                         (su-agents-prs--review-command clone worktree number level url))
     (message "Reviewing %s#%s headless in tmux window review-%s, worktree %s; its findings load when it is done"
              (plist-get row :repo) number number (abbreviate-file-name worktree))))
 
@@ -595,7 +605,9 @@ the change as a whole, `su-review-general-path'."
 (defun su-agents-prs--read-result (file)
   "The review in Claude's result FILE: its final reply, parsed, or an error.
 The reply is read from its first { to its last }, should Claude wrap
-the JSON in a code fence or a sentence after all."
+the JSON in a code fence or a sentence after all.  The result's
+session_id is kept in session-id beside FILE first, even for a review
+that failed, so S in the review can resume that session."
   (unless (file-exists-p file)
     (error "No %s: the window failed before Claude ran" (abbreviate-file-name file)))
   (let* ((text (with-temp-buffer
@@ -604,6 +616,9 @@ the JSON in a code fence or a sentence after all."
          (result (or (su-agents-prs--parse-json text)
                      (error "%s is not JSON, Claude failed: %s"
                             (abbreviate-file-name file) (truncate-string-to-width text 200))))
+         (_ (when-let* ((session (plist-get result :session_id)))
+              (with-temp-file (expand-file-name "session-id" (file-name-directory file))
+                (insert session "\n"))))
          (reply (or (plist-get result :result) ""))
          (start (string-search "{" reply))
          (end (and start (string-match "}[^}]*\\'" reply) (1+ (match-beginning 0))))
@@ -651,6 +666,74 @@ says, which the window prints."
                     (su-agents-prs--load-findings worktree)
                   (error (format "Review in %s failed: %s"
                                  (abbreviate-file-name worktree) (error-message-string err))))))
+
+;;; Asking about a pull request under review
+
+(defun su-agents-prs-ask-prompt (file worktree url)
+  "The prompt that has a Claude answer the review comments in FILE.
+WORKTREE is a checkout of pull request URL, someone else's, under
+review: the address-review skill only answers there, see its section
+on that."
+  (format "Answer my review comments in %s with the address-review skill, for the worktree %s. It is a checkout of %s, someone else's pull request that I am reviewing, so follow the skill's section on a pull request under review: answer what my OPEN comments ask you, as replies in that file, and do nothing else. Change no code and no file but that one, commit nothing, and post nothing to GitHub or anywhere else; read the code and run read-only git and gh commands to answer."
+          file worktree url))
+
+(defconst su-agents-prs--ask-denied
+  '("Edit(./**)" "Bash(git commit *)" "Bash(git push *)" "Bash(git checkout *)"
+    "Bash(git switch *)" "Bash(git reset *)" "Bash(git rebase *)" "Bash(git stash *)"
+    "Bash(gh api *)" "Bash(gh pr comment *)" "Bash(gh pr review *)" "Bash(gh pr merge *)"
+    "Bash(gh pr close *)" "Bash(gh pr edit *)" "Bash(gh issue *)")
+  "Denied outright to the Claude that answers review questions, even if
+you approve one by mistake: editing any file of the worktree, and the
+git and gh commands that change the checkout or post.")
+
+(defun su-agents-prs--ask-command (worktree session prompt)
+  "The shell command that starts a Claude in WORKTREE on PROMPT.
+Interactive, so the dashboard lists it and you can talk to it; it
+resumes SESSION, the headless review's, if non-nil.  It may use only
+the built-in tools of the review and Edit; the review's read-only tools
+run without asking, anything else asks you (manual mode), and
+`su-agents-prs--ask-denied' is refused.  The comments file is in the
+worktree's git dir, where Claude asks a person before every write
+whatever the rules, so you approve each reply's edit."
+  (let ((q #'shell-quote-argument))
+    (format "cd %s && claude %s%s --permission-mode manual --strict-mcp-config --tools %s --allowedTools %s --disallowedTools %s"
+            (funcall q worktree)
+            (funcall q prompt)
+            (if session (concat " --resume " (funcall q session)) "")
+            "Read,Grep,Glob,Bash,Skill,Agent,Edit"
+            (mapconcat q su-agents-prs--review-tools " ")
+            (mapconcat q su-agents-prs--ask-denied " "))))
+
+(defun su-agents-prs--review-pane (number)
+  "The pane of tmux window review-NUMBER as (PANE-ID . COMMAND), or nil."
+  (seq-some (lambda (line)
+              (pcase (split-string line "\t")
+                (`(,name ,pane ,command) (and (equal name (concat "review-" number))
+                                              (cons pane command)))))
+            (split-string (su-agents-prs--tmux "list-panes" "-a" "-F"
+                                               "#{window_name}\t#{pane_id}\t#{pane_current_command}")
+                          "\n" t)))
+
+(defun su-agents-prs-ask (worktree file url number)
+  "Start a Claude to answer the review comments in FILE on WORKTREE.
+WORKTREE is the review worktree of pull request URL, NUMBER.  It starts
+in the shell of tmux window review-NUMBER, made in WORKTREE if it is
+gone, and resumes the headless review's session if there was one: see
+`su-agents-prs--ask-command'.  `su-review-submit' calls this when no
+Claude runs in WORKTREE yet."
+  (let* ((session-file (expand-file-name "session-id" (file-name-directory file)))
+         (session (and (file-exists-p session-file)
+                       (with-temp-buffer
+                         (insert-file-contents session-file)
+                         (string-trim (buffer-string)))))
+         (pane (su-agents-prs--review-pane number)))
+    (when (and pane (not (member (cdr pane) '("sh" "bash" "zsh" "dash"))))
+      (user-error "Tmux window review-%s is busy running %s; S again when it is done" number (cdr pane)))
+    (su-agents-prs--type (if pane (car pane) (su-agents-prs--new-window number worktree))
+                         (su-agents-prs--ask-command worktree session
+                                                     (su-agents-prs-ask-prompt file worktree url)))
+    (message "%s Claude in tmux window review-%s to answer your comments"
+             (if session "Resumed the review's" "Started a") number)))
 
 (defun su-agents-prs--review-ready (what worktree window)
   "Open the review in WORKTREE, of WHAT, in WINDOW if it is still in the
@@ -723,9 +806,11 @@ are left alone; one at the head opens at once."
 (defun su-agents-prs--remove-review (row &optional state)
   "Remove ROW's review worktree and its ref, in the background, and say so.
 STATE, MERGED or CLOSED, is set when the removal is automatic.
-`git worktree remove' runs without --force, so it refuses a worktree
-with local changes, which is then kept and git's text said; when
-automatic, only the first time this session.  The worktree's comments
+A worktree with local changes, in a submodule too, is kept and the
+changes said; when automatic, only the first time this session.  A
+clean one is removed with --force, as `git worktree remove' refuses
+any worktree with submodules otherwise, as cloud's are; that also
+drops its ignored files, such as build output.  The worktree's comments
 go with it, as they live in its git dir."
   (let* ((worktree (su-agents-prs--worktree row))
          (number (number-to-string (plist-get row :number)))
@@ -738,7 +823,7 @@ go with it, as they live in its git dir."
      :buffer buffer
      :noquery t
      :connection-type 'pipe
-     :command (list "sh" "-c" (format "git -C %1$s worktree remove %2$s && git -C %1$s update-ref -d %3$s"
+     :command (list "sh" "-c" (format "s=$(git -C %2$s status --porcelain --ignore-submodules=none) || exit 1; if [ -n \"$s\" ]; then printf 'it has local changes:\\n%%s\\n' \"$s\"; exit 1; fi; git -C %1$s worktree remove --force %2$s && git -C %1$s update-ref -d %3$s"
                                       (shell-quote-argument clone) (shell-quote-argument worktree)
                                       (shell-quote-argument (concat "refs/su-reviews/" number))))
      :sentinel
