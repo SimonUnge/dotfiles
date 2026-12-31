@@ -182,7 +182,8 @@ Tested in batch Emacs on a scratch tmux server (`tmux -L sutest-prs -f /dev/null
 through a wrapper on `PATH`, panes `/bin/sh`, and once `zsh -f`) against a scratch
 repo with a bare origin `eero-inc/demo.git` and a `refs/pull/7/head`
 (`/tmp/sut/make-repo.sh`), with fake `claude`, `gh` and `emacsclient` that log their
-arguments and stdin: 88 checks, all passing (`bash /tmp/sut/run.sh`), for `c`/`r`
+arguments and stdin (`gh pr view` answers the state in `/tmp/sut/gh-state/<n>`):
+108 checks, all passing (`bash /tmp/sut/run.sh`), for `c`/`r`
 bindings, `c`'s shell command unchanged by the shared checkout (but for `rm -f
 result.json` now after `pr-url` is written), the window's fetch, worktree, `pr-url`
 and `result.json`, Claude's arguments, the emacsclient call,
@@ -195,10 +196,33 @@ no worktree (in the background, a second `r` refused meanwhile, then opened in t
 frame at the head, detached, with `pr-url`, which `P` reads), at the head (opened at
 once, no process), behind the head and clean (moved, then opened), with local changes
 (opened at once, commit and changes kept, the message), no clone, no such PR and an
-unreachable origin (git's text, no worktree), and ready after its window is gone (only
-the message). Review
-worktrees stay until removed with `git -C ~/git/<repo> worktree remove
-~/git/reviews/<repo>-<n>`, which deletes their comments too.
+unreachable origin (git's text, no worktree), ready after its window is gone (only
+the message), and removal: merged and closed ones removed with their refs, open ones
+off the lists, listed ones (not even asked) and ones whose state check failed kept,
+only `gh pr view` called, a closed one with local changes kept with git's reason said
+once over two fetches, and `k` (asks, no keeps it, yes removes it and its ref, local
+changes kept and said each time, no worktree).
+
+### Removing review worktrees
+
+A review worktree goes with `git -C ~/git/<repo> worktree remove` (never `--force`) and
+its `refs/su-reviews/<n>` with `git update-ref -d`, in the background. This deletes its
+su-review comments too, as they live in the worktree's git dir; for a merged or closed
+PR that is intended, and `k` asks first.
+
+- **By itself** (`su-agents-prs--clean-reviews`, after every successful fetch): each
+  directory `<repo>-<n>` under `~/git/reviews` whose PR the fetch did not list has its
+  state asked with `gh pr view <url> --json state` (read-only), as a PR can leave the
+  lists while open, once Simon has reviewed it. Only MERGED or CLOSED is removed. This
+  is one small call per unlisted worktree per fetch, so it is repeated every fetch,
+  not remembered: one closed later is still found. A failed call keeps the worktree.
+  One that is being prepared, checked or removed is skipped.
+- **Local changes**: git refuses, the worktree stays, and "Kept review worktree ... of
+  repo#n (closed): <git's text>" is said once per Emacs session; it is retried silently
+  on each fetch, so it goes once the changes are committed or dropped.
+- **`k`** on a row (`su-agents-prs-remove-review`): `y-or-n-p` "Remove <dir> and its
+  review comments?", then the same removal; a refusal is said every time. No worktree:
+  "No review worktree of repo#n".
 
 Left out on purpose: threads waiting for your reply, team review requests, GitLab.
 
@@ -289,7 +313,7 @@ or made with `c` in `C-c p` only), `O` open the comments file.
 
 Pull requests buffer: `RET` copy link, `m` hide, `d` dismiss, `D` list put away, `U`
 bring all back, `r` review it yourself, `c` headless Claude review into the same review,
-`g` fetch. A comment is written in a compose buffer: `C-c C-c` saves, `C-c C-k`
+`k` remove its review worktree, `g` fetch. A comment is written in a compose buffer: `C-c C-c` saves, `C-c C-k`
 cancels.
 
 Mode line: `⚑N` agents blocked on you (`waiting` or `asks`), `✓N` results you have not

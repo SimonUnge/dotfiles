@@ -21,7 +21,8 @@
 ;; review worktree at its head, for you to review.  c has a headless
 ;; Claude /code-review that may only read review it; its findings become
 ;; comments on the diff lines of the same review.  P there posts the
-;; ones you keep as one GitHub review.
+;; ones you keep as one GitHub review.  A review worktree goes when its
+;; pull request is merged or closed, or on k.
 ;;
 ;; One GraphQL query through `gh' runs in the background every
 ;; `su-agents-prs-interval' seconds and on g, so the buffer never waits
@@ -228,7 +229,8 @@ changed, in epoch seconds."
                                                                   :false-object nil))
                                              :data))
                                  su-agents-prs--error nil)
-                           (su-agents-prs--forget-closed))
+                           (su-agents-prs--forget-closed)
+                           (su-agents-prs--clean-reviews))
                        (setq su-agents-prs--error
                              (string-trim (with-current-buffer " *su-agents-prs-stderr*" (buffer-string)))))
                    (kill-buffer buffer)
@@ -713,6 +715,107 @@ are left alone; one at the head opens at once."
                     (abbreviate-file-name worktree)))
           (t (su-agents-prs--prepare-review row (selected-window))))))
 
+;;; Removing review worktrees
+
+(defvar su-agents-prs--kept-reviews nil
+  "Review worktrees whose automatic removal was refused, said once already.")
+
+(defun su-agents-prs--remove-review (row &optional state)
+  "Remove ROW's review worktree and its ref, in the background, and say so.
+STATE, MERGED or CLOSED, is set when the removal is automatic.
+`git worktree remove' runs without --force, so it refuses a worktree
+with local changes, which is then kept and git's text said; when
+automatic, only the first time this session.  The worktree's comments
+go with it, as they live in its git dir."
+  (let* ((worktree (su-agents-prs--worktree row))
+         (number (number-to-string (plist-get row :number)))
+         (what (format "%s#%s%s" (plist-get row :repo) number
+                       (if state (format " (%s)" (downcase state)) "")))
+         (clone (expand-file-name (plist-get row :repo) su-agents-prs-clones-dir))
+         (buffer (generate-new-buffer " *su-agents-prs-remove*")))
+    (make-process
+     :name (concat "su-agents-prs-remove " worktree)
+     :buffer buffer
+     :noquery t
+     :connection-type 'pipe
+     :command (list "sh" "-c" (format "git -C %1$s worktree remove %2$s && git -C %1$s update-ref -d %3$s"
+                                      (shell-quote-argument clone) (shell-quote-argument worktree)
+                                      (shell-quote-argument (concat "refs/su-reviews/" number))))
+     :sentinel
+     (lambda (process _event)
+       (unless (process-live-p process)
+         (unwind-protect
+             (if (zerop (process-exit-status process))
+                 (progn (setq su-agents-prs--kept-reviews (delete worktree su-agents-prs--kept-reviews))
+                        (message "Removed review worktree %s of %s" (abbreviate-file-name worktree) what))
+               (unless (and state (member worktree su-agents-prs--kept-reviews))
+                 (when state
+                   (push worktree su-agents-prs--kept-reviews))
+                 (message "Kept review worktree %s of %s: %s" (abbreviate-file-name worktree) what
+                          (string-trim (with-current-buffer buffer (buffer-string))))))
+           (kill-buffer buffer)))))))
+
+(defun su-agents-prs--review-rows ()
+  "The review worktrees there are, each as a row with its pull request's
+repo, number and url, read from the worktree's name."
+  (and (file-directory-p su-agents-prs-reviews-dir)
+       (seq-keep (lambda (name)
+                   (and (string-match "\\`\\(.+\\)-\\([0-9]+\\)\\'" name)
+                        (let ((repo (match-string 1 name)) (number (match-string 2 name)))
+                          (list :repo repo :number (string-to-number number)
+                                :url (format "https://github.com/%s/%s/pull/%s" su-agents-prs-org repo number)))))
+                 (directory-files su-agents-prs-reviews-dir nil "\\`[^.]"))))
+
+(defun su-agents-prs--busy-p (worktree)
+  "Non-nil if a checkout, state check or removal of WORKTREE is running."
+  (seq-some (lambda (what) (process-live-p (get-process (concat what " " worktree))))
+            '("su-agents-prs-review" "su-agents-prs-state" "su-agents-prs-remove")))
+
+(defun su-agents-prs--clean-reviews ()
+  "Remove the review worktrees of pull requests that are merged or closed.
+After each fetch, every worktree whose pull request the fetch did not
+list has its state asked with `gh pr view', in the background; one can
+leave the lists while still open, once you have reviewed it, so not
+being listed is not enough.  That is one small call per such worktree
+per fetch, cheap enough to repeat, so one closed later is still found.
+Merged or closed ones go: see `su-agents-prs--remove-review'.  A
+failed call keeps the worktree."
+  (dolist (row (su-agents-prs--review-rows))
+    (let ((worktree (su-agents-prs--worktree row)))
+      (unless (or (seq-find (lambda (listed) (equal (plist-get listed :url) (plist-get row :url)))
+                            su-agents-prs--rows)
+                  (su-agents-prs--busy-p worktree))
+        (let ((buffer (generate-new-buffer " *su-agents-prs-state*")))
+          (make-process
+           :name (concat "su-agents-prs-state " worktree)
+           :buffer buffer
+           :noquery t
+           :connection-type 'pipe
+           ;; Only the state: a failure is told by the exit status alone
+           :command (list "sh" "-c" (format "gh pr view %s --json state --jq .state 2>/dev/null"
+                                            (shell-quote-argument (plist-get row :url))))
+           :sentinel
+           (lambda (process _event)
+             (unless (process-live-p process)
+               (let ((state (string-trim (with-current-buffer buffer (buffer-string)))))
+                 (kill-buffer buffer)
+                 (when (and (zerop (process-exit-status process)) (member state '("MERGED" "CLOSED")))
+                   (su-agents-prs--remove-review row state)))))))))))
+
+(defun su-agents-prs-remove-review ()
+  "Remove the review worktree of the pull request at point, after asking.
+Its comments go with it.  One with local changes is kept: see
+`su-agents-prs--remove-review'."
+  (interactive)
+  (let* ((row (su-agents-prs--row-at-point))
+         (worktree (su-agents-prs--worktree row)))
+    (unless (file-directory-p worktree)
+      (user-error "No review worktree of %s#%s" (plist-get row :repo) (plist-get row :number)))
+    (when (su-agents-prs--busy-p worktree)
+      (user-error "%s is busy, try again soon" (abbreviate-file-name worktree)))
+    (when (y-or-n-p (format "Remove %s and its review comments? " (abbreviate-file-name worktree)))
+      (su-agents-prs--remove-review row))))
+
 (defun su-agents-prs-toggle-hidden ()
   "List the hidden and dismissed pull requests too, dimmed, or stop listing them.
 On one of them, m or d brings it back."
@@ -739,6 +842,7 @@ On one of them, m or d brings it back."
   "D"   #'su-agents-prs-toggle-hidden
   "c"   #'su-agents-prs-code-review
   "r"   #'su-agents-prs-open-review
+  "k"   #'su-agents-prs-remove-review
   "U"   #'su-agents-prs-unhide-all
   "g"   #'su-agents-prs-refresh)
 
@@ -750,7 +854,9 @@ hidden and dismissed too, dimmed, where m or d on one brings it back,
 U brings them all back, r opens one in su-review for you to review,
 c has a headless Claude /code-review it in a new tmux window (C-u c
 asks for the level), its findings becoming comments in the same
-review; there P posts the comments you keep.  g fetches now.
+review; there P posts the comments you keep.  k removes one's review
+worktree, with its comments; that of a merged or closed one goes by
+itself after a fetch.  g fetches now.
 \\{su-agents-prs-mode-map}"
   (setq tabulated-list-format [("Why" 9 nil)
                                ("Repo" 24 nil)
