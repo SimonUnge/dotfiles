@@ -8,7 +8,7 @@
 ;; `/address-review <comments file> <worktree>' to the Claude that owns
 ;; the work, which answers each comment in the same file.  Its replies
 ;; show up as they are written.  In the review of a pull request, made
-;; with c in `su-agents-prs', P posts the open comments to it as one
+;; with r or c in `su-agents-prs', P posts the open comments to it as one
 ;; GitHub review instead.
 ;;
 ;; Comments live in <git dir>/agent-review/<branch>.org.  The git dir is
@@ -442,11 +442,11 @@ A comment without the line is posted whole.")
 
 (defun su-review--pull-request ()
   "This review's pull request as (OWNER REPO NUMBER URL).
-Read from agent-review/pr-url, which only a review started with c in
+Read from agent-review/pr-url, which only a review started with r or c in
 the pull requests buffer has."
   (let ((file (expand-file-name "pr-url" (file-name-directory su-review--file))))
     (unless (file-exists-p file)
-      (user-error "Not the review of a pull request: c in C-c p starts one"))
+      (user-error "Not the review of a pull request: r in C-c p starts one"))
     (let ((url (string-trim (with-temp-buffer
                               (insert-file-contents file)
                               (buffer-string)))))
@@ -530,7 +530,7 @@ On failure, a user error with what GitHub and gh said."
 
 (defun su-review-post ()
   "Post the open comments to the pull request as one GitHub review.
-Only in the review of a pull request started with c in the pull
+Only in the review of a pull request started with r or c in the pull
 requests buffer.  Comments on a line of the diff are posted on it, the
 rest in the review's overall comment.  Of a comment with a line
 \"To post:\", only what follows it is posted.  Asks for the review's

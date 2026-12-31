@@ -70,10 +70,42 @@ comes back. The mode line counts both. `D` lists them too, dimmed and marked
 `hidden` or `dismissed` (headings still count only the others), and `m` or `d` on one
 brings it back; `U` brings them all back.
 
-### Reviewing one with Claude: `c`, `r`, then `P`
+### Reviewing one: `r` yourself, `c` with Claude, then `P`
 
 Idea from pr-radar: Claude reviews headless with read-only tools and an output
-contract, you see every comment, and only you post, as one review.
+contract, you see every comment, and only you post, as one review. Both keys land in
+the same su-review buffer on the PR's review worktree `~/git/reviews/<repo>-<n>`, so
+Claude's findings and your own comments sit side by side and `P` posts them together.
+
+**`r`** on any PR opens su-review on its review worktree, for Simon to review it
+himself (`c` on a line comments, `P` posts), with or without a Claude review. The
+worktree is made and moved by the same shell command `c` uses up to Claude,
+`su-agents-prs--checkout-command` (fetch the head as `refs/su-reviews/<n>` and the
+default branch, detached checkout or `git worktree add --detach`, write `pr-url`); `c`
+types it into its tmux window followed by the Claude part, `r` runs it as an Emacs
+process (`sh -c`) with a sentinel, so Emacs never waits for a checkout of cloud that
+takes tens of seconds. What `r` does:
+
+- No worktree: "Preparing review of repo#n...", the command in the background, then
+  su-review in the window that was selected when `r` was pressed, if that window is
+  still live in the selected frame; otherwise only "Review of repo#n ready; r on it in
+  C-c p opens it". `r` again meanwhile says it is still preparing.
+- A worktree at the PR's head (`headRefOid`, now read by the fetch query, against the
+  worktree's HEAD): opens at once, no network.
+- A worktree behind the head and clean (`git status --porcelain` empty, untracked
+  files count): moved to the head in the background as above, then opened. A fetch is
+  network, so it is only done when the head moved.
+- Behind the head with local changes: they are not touched; the review opens at its
+  commit and the message says it was left there, not moved to the head. Decided so
+  because a detached checkout would carry the changes onto the new head or refuse,
+  and either would surprise; commit or stash them and `r` again to move it. (`c` still
+  checks out regardless, as before.)
+- No clone: the `user-error` "No clone of eero-inc/<repo> in ~/git/<repo>". A failed
+  fetch or checkout (no such PR, origin unreachable): "Could not prepare the review of
+  repo#n: " and git's own text; nothing is made.
+
+The head in the row is from the last fetch, up to 5 minutes old; `g` first if the PR
+was just pushed.
 
 1. **`c`** on a PR (`C-u c` asks for low, medium, high, xhigh or max; the skill keeps
    max for an explicit ask, which picking it is; without, `/code-review` reuses the
@@ -82,8 +114,9 @@ contract, you see every comment, and only you post, as one review.
    `refs/su-reviews/<n>` (a ref no branch uses, so the main clone's branch never moves
    under an agent) plus origin's default branch (so the review diff's merge-base is
    current), checks it out detached in `~/git/reviews/<repo>-<n>` (made the first time,
-   moved to the new head after), writes the PR URL to `<git dir>/agent-review/pr-url`,
-   and runs `claude -p` there. Emacs never waits. The window shows no progress while
+   moved to the new head after), writes the PR URL to `<git dir>/agent-review/pr-url`
+   (all of this is `su-agents-prs--checkout-command`, shared with `r`), and runs
+   `claude -p` there. Emacs never waits. The window shows no progress while
    Claude runs (`-p` prints only at the end), and the agent dashboard does not list it:
    it reads only interactive sessions.
 2. Claude's prompt (`su-agents-prs--review-prompt`): run the code-review skill on the
@@ -149,13 +182,21 @@ Tested in batch Emacs on a scratch tmux server (`tmux -L sutest-prs -f /dev/null
 through a wrapper on `PATH`, panes `/bin/sh`, and once `zsh -f`) against a scratch
 repo with a bare origin `eero-inc/demo.git` and a `refs/pull/7/head`
 (`/tmp/sut/make-repo.sh`), with fake `claude`, `gh` and `emacsclient` that log their
-arguments and stdin: 65 checks, all passing, for `c`/`r` bindings, the window's
-fetch, worktree, `pr-url` and `result.json`, Claude's arguments, the emacsclient call,
+arguments and stdin: 88 checks, all passing (`bash /tmp/sut/run.sh`), for `c`/`r`
+bindings, `c`'s shell command unchanged by the shared checkout (but for `rm -f
+result.json` now after `pr-url` is written), the window's fetch, worktree, `pr-url`
+and `result.json`, Claude's arguments, the emacsclient call,
 the loader (RIGHT, LEFT, range, file, general, outside the diff, a second load
 resolving the first, your comment kept), `P` bound at a diff line, the JSON posted
 (endpoint, commit, event, 4 inline comments, the body), the preview, ADDRESSED after,
 a second `P` posting nothing, a refused post showing GitHub's 422 text and leaving the
-comment OPEN, `pending` sending no event, and each loader failure message. Review
+comment OPEN, `pending` sending no event, each loader failure message, and `r`: with
+no worktree (in the background, a second `r` refused meanwhile, then opened in this
+frame at the head, detached, with `pr-url`, which `P` reads), at the head (opened at
+once, no process), behind the head and clean (moved, then opened), with local changes
+(opened at once, commit and changes kept, the message), no clone, no such PR and an
+unreachable origin (git's text, no worktree), and ready after its window is gone (only
+the message). Review
 worktrees stay until removed with `git -C ~/git/<repo> worktree remove
 ~/git/reviews/<repo>-<n>`, which deletes their comments too.
 
@@ -243,12 +284,13 @@ PR:"), `k` kill,
 reboot, `W` save the session record and tmux layout now, `?` help including the states.
 
 Review buffer: `c` comment on the line (not `C`: Magit binds that on diff lines), `A`
-reply, `R` resolve, `S` submit, `P` post to the pull request (a review made with `c`
-in `C-c p` only), `O` open the comments file.
+reply, `R` resolve, `S` submit, `P` post to the pull request (a review opened with `r`
+or made with `c` in `C-c p` only), `O` open the comments file.
 
 Pull requests buffer: `RET` copy link, `m` hide, `d` dismiss, `D` list put away, `U`
-bring all back, `c` headless Claude review, `r` open its comments, `g` fetch. A comment is written in a
-compose buffer: `C-c C-c` saves, `C-c C-k` cancels.
+bring all back, `r` review it yourself, `c` headless Claude review into the same review,
+`g` fetch. A comment is written in a compose buffer: `C-c C-c` saves, `C-c C-k`
+cancels.
 
 Mode line: `⚑N` agents blocked on you (`waiting` or `asks`), `✓N` results you have not
 looked at (`new`). It leaves out `asked` on purpose, so ⚑ only counts what you have not
@@ -396,7 +438,8 @@ bindings only when it loads; `magit-diff-refine-hunk 'all`. claude-code-ide move
    run the fixes like any finding.
 3. Delete `/tmp/su-test` and `/tmp/surev-test` when no longer needed.
 4. Try `c`, `r`, `P` for real once loaded (only batch-tested so far). The PR review
-   test is kept in `/tmp/sut`: `sh make-repo.sh`, start `tmux -L sutest-prs -f
-   /dev/null` with `/tmp/sut/bin` first in `PATH` and `default-shell /bin/sh`, then
-   `emacs -Q --batch -L lisp -l /tmp/sut/test-prs.el` from `.emacs.d`. Delete it when
-   no longer needed.
+   test is kept in `/tmp/sut`: `bash /tmp/sut/run.sh` runs `make-repo.sh`, starts
+   `tmux -L sutest-prs -f /dev/null` with `/tmp/sut/bin` first in `PATH` and
+   `default-shell /bin/sh`, then `emacs -Q --batch -L lisp -l /tmp/sut/test-prs.el`
+   from `.emacs.d`, output in `/tmp/sut/test-output.txt`; `/tmp/sut/compile.sh`
+   byte-compiles. Delete it when no longer needed.
