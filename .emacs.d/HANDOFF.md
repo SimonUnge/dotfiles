@@ -168,15 +168,35 @@ was just pushed.
 6. **`S`** in the review buffer asks questions: in a review worktree (one with
    `pr-url`) the Claude only answers. The loader keeps the headless run's
    `session_id` (a field of the `--output-format json` result) in `<git
-   dir>/agent-review/session-id`, even when the review failed. `S` sends to a Claude
-   already running in the worktree (the same lookup as for agent work: the dashboard
-   row it was opened from, then any Claude whose pane is in the worktree), as a
-   bracketed paste. With none, `su-agents-prs-ask` types into the shell of tmux window
-   `review-<n>` (made in the worktree if gone; refused while it runs something else,
-   such as the headless review) `cd <worktree> && claude <prompt> --resume
-   <session-id>` (plain `claude <prompt>` without a session id), interactive, so the
-   dashboard lists it and Simon can talk to it directly; the prompt as the initial
-   argument means no waiting for it to be ready. The prompt
+   dir>/agent-review/session-id`, even when the review failed. The answering Claude
+   runs **inside Emacs**, in claude-code-ide (ghostel terminal, side window on the
+   right, width 100, with its Emacs MCP tools), beside the su-review diff, whose window
+   stays. `su-agents-prs-ask`: with `default-directory` the worktree, it looks up
+   claude-code-ide's session for the worktree (`claude-code-ide-mcp--sessions-for-project`
+   on `claude-code-ide--get-working-directory`); if there is one, it shows it
+   (`claude-code-ide--display-buffer-in-side-window`) and sends the prompt
+   (`claude-code-ide-send-prompt`). Otherwise it calls `claude-code-ide` with
+   `current-prefix-arg` nil (no instance name asked), `claude-code-ide-cli-extra-flags`
+   let-bound to `<prompt> [--resume <session-id>] --permission-mode manual
+   --strict-mcp-config --tools ... --disallowedTools ...`
+   (`su-agents-prs--ask-flags`) and `claude-code-ide-mcp-allowed-tools` let-bound to
+   the review's read-only tools plus claude-code-ide's Emacs tools
+   (`su-agents-prs--ask-allowed`), which claude-code-ide passes as its one
+   `--allowedTools`. The prompt is Claude's first input as a CLI argument, so there is
+   no waiting for the terminal to be ready; it comes first in the extra flags because
+   `--disallowedTools` takes every word after it, up to claude-code-ide's own
+   `--mcp-config`. claude-code-ide splits its command line with
+   `split-string-shell-command`, which cuts at `;`, `&` and `|` even inside quotes
+   (found by the test, which builds the real command line), so the prompt has none.
+   `--strict-mcp-config` is kept: it drops every configured MCP server (GitHub,
+   Slack, ...) but still reads claude-code-ide's `--mcp-config`, so its Emacs tools
+   (xref, imenu, tree-sitter, project info, all read-only) stay; denying GitHub's tools
+   by name instead would miss any other server that can post. The IDE connection's
+   `executeCode` (Lisp evaluated in this Emacs) is denied by name. These sessions live
+   in the daemon: they end with it, and the agent dashboard and the session restore
+   do not list them (they read tmux). The tmux path for this (`review-<n>` window,
+   `--ask-command`, `--review-pane`, the busy check) was removed; `S` in a PR review
+   no longer looks at tmux Claudes at all. The prompt
    (`su-agents-prs-ask-prompt`) names the comments file, the worktree and the URL and
    asks for the address-review skill's new section "A pull request under review":
    reply to the OPEN comments that ask Claude something and set them ADDRESSED (so `P`
@@ -185,18 +205,18 @@ was just pushed.
    code changes, no commits, no posting. The skill is reused rather than a separate
    prompt because its file format and reply protocol are the same; the new section
    turns the fix round off. Restricted: `--permission-mode manual` (not Simon's
-   `auto`, whose classifier could approve a code edit), `--strict-mcp-config`,
+   `auto`, whose classifier could approve a code edit), `--strict-mcp-config` as above,
    `--tools Read,Grep,Glob,Bash,Skill,Agent,Edit` (no Write, NotebookEdit, WebFetch),
    the review's read-only tools allowed without asking, and `--disallowedTools
    Edit(./**)` (every file of the worktree; the comments file is outside it, in the
    git dir) plus `git commit/push/checkout/switch/reset/rebase/stash` and `gh api`,
-   `gh pr comment/review/merge/close/edit`, `gh issue`, denied even if approved by
-   mistake. Not restricted: Edit cannot be allowed for the comments file alone, as
+   `gh pr comment/review/merge/close/edit`, `gh issue` and `mcp__ide__executeCode`,
+   denied even if approved by mistake. Not restricted: Edit cannot be allowed for the comments file alone, as
    Claude asks a person before any write in a git dir whatever the rules, so Simon
    approves each reply's edit (or allows it for the session); other Bash commands ask
    rather than being denied, as a full read-only allowlist of shell commands is not
    possible. Outside a review worktree `S` is as before (`/address-review` to the
-   agent working there). The review buffer redraws when the comments file changes, as
+   tmux agent working there). The review buffer redraws when the comments file changes, as
    before (a `file-notify` watch on its directory).
 
 Why not the more obvious ways (found in the real runs on smithy-apis#787, under
@@ -216,7 +236,7 @@ through a wrapper on `PATH`, panes `/bin/sh`, and once `zsh -f`) against a scrat
 repo with a bare origin `eero-inc/demo.git` and a `refs/pull/7/head`
 (`/tmp/sut/make-repo.sh`), with fake `claude`, `gh` and `emacsclient` that log their
 arguments and stdin (`gh pr view` answers the state in `/tmp/sut/gh-state/<n>`):
-151 checks, all passing (`bash /tmp/sut/run.sh`), for `c`/`r`
+156 checks, all passing (`bash /tmp/sut/run.sh`), for `c`/`r`
 bindings, `c`'s shell command unchanged by the shared checkout (but for `rm -f
 result.json` now after `pr-url` is written), the window's fetch, worktree, `pr-url`
 and `result.json`, Claude's arguments, the emacsclient call,
@@ -237,15 +257,20 @@ once over two fetches, `k` (asks, no keeps it, yes removes it and its ref, local
 changes kept and said each time, no worktree), submodules (the scratch repo has one,
 `lib`, from a bare `sub.git`: plain `worktree remove` refuses, a clean worktree with
 it initialized is removed, one with a change inside it kept and the change said), and
-`S`: the session id kept, `S` bound, no Claude there (types into the existing
-`review-7` window, `--resume <id>`, interactive, in the worktree, the prompt's file,
-worktree, URL and its ban on changes, commits and posting, every restricting
-argument, no Write), the fake Claude's reply in the file and the review redrawn with
-it, no session id and no window (a plain `claude` with the prompt in a new window), a
-busy window refused, a Claude already there (the prompt pasted into its pane, none
-started), and outside a PR review (the old refusal, and `/address-review` sent). The
-redraw is driven by a synthetic `file-notify` event: batch Emacs in this sandbox gets
-no inotify events at all (checked again with a bare probe).
+`S`: the session id kept, `S` bound, and with claude-code-ide's lookup, start, send
+and display stubbed (batch Emacs runs no terminal) but its real command builder run
+on the extra flags, its MCP server faked, and the result split as the ghostel
+backend splits it: no session there (started in the worktree, no instance name, the
+prompt whole as the first word after claude-code-ide's system prompt, `--resume
+<id>`, manual mode, `--strict-mcp-config` with its `--mcp-config` kept, the tools,
+every denial ending before `--mcp-config`, one `--allowedTools` with the review's
+tools and the Emacs tools, no Write, no tmux window, the review window kept), a
+session there (sent the prompt, shown in the side window beside the review window,
+none started), a reply landing redrawing the review, no session id (not resumed), a
+live tmux Claude in the review worktree (ignored, nothing pasted), and outside a PR
+review (the old refusal, `/address-review` pasted into the tmux Claude, nothing in
+Emacs). The redraw is driven by a synthetic `file-notify` event: batch Emacs in this
+sandbox gets no inotify events at all (checked again with a bare probe).
 
 ### Removing review worktrees
 
@@ -358,7 +383,7 @@ PR:"), `k` kill,
 reboot, `W` save the session record and tmux layout now, `?` help including the states.
 
 Review buffer: `c` comment on the line (not `C`: Magit binds that on diff lines), `A`
-reply, `R` resolve, `S` submit (in a PR review: ask a Claude, started if none runs), `P`
+reply, `R` resolve, `S` submit (in a PR review: ask a Claude in Emacs, beside the diff), `P`
 post to the pull request (a review opened with `r`
 or made with `c` in `C-c p` only), `O` open the comments file.
 

@@ -9,8 +9,8 @@
 ;; the work, which answers each comment in the same file.  Its replies
 ;; show up as they are written.  In the review of a pull request, made
 ;; with r or c in `su-agents-prs', P posts the open comments to it as one
-;; GitHub review, and S has a Claude answer the questions in them, one
-;; started for it if none runs there.
+;; GitHub review, and S has a Claude in Emacs, beside the diff, answer
+;; the questions in them, one started for it if none runs there.
 ;;
 ;; Comments live in <git dir>/agent-review/<branch>.org.  The git dir is
 ;; per worktree and outside the working tree, so the file is never
@@ -48,8 +48,7 @@
   :group 'tools)
 
 ;; Loaded by S only in the review of a pull request
-(declare-function su-agents-prs-ask "su-agents-prs" (worktree file url number))
-(declare-function su-agents-prs-ask-prompt "su-agents-prs" (file worktree url))
+(declare-function su-agents-prs-ask "su-agents-prs" (worktree file url))
 
 (defface su-review-open '((t :inherit warning :weight bold))
   "Heading of a comment the agent has not answered.")
@@ -420,42 +419,37 @@ orchestrator that launched it, which has the pane.  A review opened
 from a dashboard row offers that row's agent first, which covers
 subagents the status hook never saw.
 
-In the review of a pull request, someone else's, the Claude only
-answers what the comments ask: see `su-agents-prs-ask-prompt'.  With
-no Claude in the worktree, one is started for it, resuming the
-headless review's session if there was one: see `su-agents-prs-ask'."
+In the review of a pull request, someone else's, a Claude in this
+Emacs, beside the review, only answers what the comments ask, and is
+started for it if there is none: see `su-agents-prs-ask'."
   (interactive)
   (unless (seq-some (lambda (c) (equal (plist-get c :state) "OPEN"))
                     (su-review--read su-review--file))
     (user-error "No open comments"))
-  (let* ((pr (and (file-exists-p (expand-file-name "pr-url" (file-name-directory su-review--file)))
-                  (su-review--pull-request)))
-         ;; Only panes Claude's registry has a live session in: the tmux
-         ;; listing is as old as the dashboard's last refresh, and can still
-         ;; show a Claude, like a finished headless review, in what is now a shell
-         (rows (seq-filter (lambda (row) (gethash (plist-get row :target) su-agents--sessions))
-                           (append (and su-review--recipient
-                                        (su-agents-live-p su-review--recipient)
-                                        (list su-review--recipient))
-                                   (su-agents-agents-in su-review--root)))))
-    (when pr
-      (require 'su-agents-prs))
-    (if (and pr (null rows))
-        (su-agents-prs-ask su-review--root su-review--file (nth 3 pr) (nth 2 pr))
-      (let* ((choices (seq-uniq
-                       (mapcar (lambda (row) (cons (su-agents-describe row) (plist-get row :target)))
-                               (or rows
-                                   (user-error "No Claude or subagent is working in %s"
-                                               su-review--root)))
-                       (lambda (a b) (equal (cdr a) (cdr b)))))
-             (choice (if (cdr choices)
-                         (assoc (completing-read "Send review to: " choices nil t) choices)
-                       (car choices))))
-        (su-agents-send-to (cdr choice)
-                           (if pr
-                               (su-agents-prs-ask-prompt su-review--file su-review--root (nth 3 pr))
-                             (format "/address-review %s %s" su-review--file su-review--root)))
-        (message "Review sent to %s" (car choice))))))
+  (if (file-exists-p (expand-file-name "pr-url" (file-name-directory su-review--file)))
+      (progn
+        (require 'su-agents-prs)
+        (su-agents-prs-ask su-review--root su-review--file (nth 3 (su-review--pull-request))))
+    (let* ((rows (seq-filter
+                  ;; Only panes Claude's registry has a live session in: the
+                  ;; tmux listing is as old as the dashboard's last refresh,
+                  ;; and can still show a Claude that has exited
+                  (lambda (row) (gethash (plist-get row :target) su-agents--sessions))
+                  (append (and su-review--recipient
+                               (su-agents-live-p su-review--recipient)
+                               (list su-review--recipient))
+                          (su-agents-agents-in su-review--root))))
+           (choices (seq-uniq
+                     (mapcar (lambda (row) (cons (su-agents-describe row) (plist-get row :target)))
+                             (or rows
+                                 (user-error "No Claude or subagent is working in %s"
+                                             su-review--root)))
+                     (lambda (a b) (equal (cdr a) (cdr b)))))
+           (choice (if (cdr choices)
+                       (assoc (completing-read "Send review to: " choices nil t) choices)
+                     (car choices))))
+      (su-agents-send-to (cdr choice) (format "/address-review %s %s" su-review--file su-review--root))
+      (message "Review sent to %s" (car choice)))))
 
 ;;; Posting to the pull request
 

@@ -2,8 +2,9 @@
 ;;; Commentary:
 ;; Claude sessions live in tmux; Emacs is the control panel over them.
 ;; su-agents is the dashboard and mode-line counter, su-review the local
-;; review comments on a worktree's diff.  claude-code-ide stays available
-;; for running a Claude inside Emacs.
+;; review comments on a worktree's diff.  claude-code-ide runs a Claude
+;; inside Emacs: on C-c A, and for S in the review of a pull request,
+;; which answers questions beside the diff.
 ;;
 ;;; Code:
 
