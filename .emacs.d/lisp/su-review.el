@@ -430,10 +430,14 @@ headless review's session if there was one: see `su-agents-prs-ask'."
     (user-error "No open comments"))
   (let* ((pr (and (file-exists-p (expand-file-name "pr-url" (file-name-directory su-review--file)))
                   (su-review--pull-request)))
-         (rows (append (and su-review--recipient
-                            (su-agents-live-p su-review--recipient)
-                            (list su-review--recipient))
-                       (su-agents-agents-in su-review--root))))
+         ;; Only panes Claude's registry has a live session in: the tmux
+         ;; listing is as old as the dashboard's last refresh, and can still
+         ;; show a Claude, like a finished headless review, in what is now a shell
+         (rows (seq-filter (lambda (row) (gethash (plist-get row :target) su-agents--sessions))
+                           (append (and su-review--recipient
+                                        (su-agents-live-p su-review--recipient)
+                                        (list su-review--recipient))
+                                   (su-agents-agents-in su-review--root)))))
     (when pr
       (require 'su-agents-prs))
     (if (and pr (null rows))
